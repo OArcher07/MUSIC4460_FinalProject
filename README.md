@@ -58,17 +58,17 @@ on channel 1:
 
 | CC | Packet property |
 | --- | --- |
-| 20 | Packet length |
-| 21 | Inverse time since the previous packet (shorter gap = higher value) |
-| 22 | Packet count in the preceding one-second window |
-| 28 | Packet density per ten-second window |
+| 61 | Packet length |
+| 47 | Inverse time since the previous packet (shorter gap = higher value) |
+| 40 | Packet count in the preceding one-second window |
+| 4 | Packet density per ten-second window |
 
-Numeric properties are scaled to 0–127 over the capture. CC 28 carries the
-density value already written to `automation.csv`. A suggested FM4 MIDI Learn
-mapping is CC 20 to Operator 1 Out, CC 21 to LFO Rate, CC 22 to Amp Amt, and
-CC 28 to Chorus/Flanger Mix. These assignments keep packet-by-packet movement
-separate from the slower density automation. The control-change numbers are
-defined by `CONTROL_CHANGE_NUMBERS` in the script.
+Numeric properties are scaled to 0–127 over the capture. CC 4 carries the
+density value already written to `automation.csv`. These are the CC numbers
+assigned in FM4: CC 61 to Operator 1 Out, CC 47 to LFO Rate, CC 40 to Amp Amt,
+and CC 4 to Chorus/Flanger Mix. These assignments keep packet-by-packet
+movement separate from the slower density automation. The control-change
+numbers are defined by `CONTROL_CHANGE_NUMBERS` in the script.
 
 List MIDI output ports Python can use with:
 
@@ -81,10 +81,10 @@ control, then run the test for its CC. The program waits three seconds and
 alternates the value so you can see the control respond:
 
 ```bash
-python3 wireshark_to_mid.py --midi-port "IAC Driver Bus 1" --learn-cc 20
+python3 wireshark_to_mid.py --midi-port "IAC Driver Bus 1" --learn-cc 61
 ```
 
-Repeat with `--learn-cc 21`, `--learn-cc 22`, and `--learn-cc 28` for the other
+Repeat with `--learn-cc 47`, `--learn-cc 40`, and `--learn-cc 4` for the other
 controls. After learning them, run the CSV playback command above.
 
 ## Output

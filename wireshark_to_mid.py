@@ -34,10 +34,10 @@ MIN_NOTE_SECONDS = 1.2
 MAX_NOTE_SECONDS = 3.6
 MIDI_CHANNEL = 0
 CONTROL_CHANGE_NUMBERS = {
-    "packet_length": 20,
-    "inter_packet_gap": 21,
-    "packet_rate": 22,
-    "packet_density": 28,
+    "packet_length": 61,
+    "inter_packet_gap": 47,
+    "packet_rate": 40,
+    "packet_density": 4,
 }
 
 
@@ -567,8 +567,8 @@ def main(csv_file, midi_port=None):
             f"(approximately {TARGET_COMPOSITION_SECONDS} seconds)."
         )
         print(
-            "  CC 20: packet length; CC 21: inverse inter-packet gap; "
-            "CC 22: one-second packet rate; CC 28: 10-second packet density."
+            "  CC 61: packet length; CC 47: inverse inter-packet gap; "
+            "CC 40: one-second packet rate; CC 4: 10-second packet density."
         )
         play_midi(
             note_ideas_by_layer,
