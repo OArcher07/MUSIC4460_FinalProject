@@ -37,11 +37,6 @@ CONTROL_CHANGE_NUMBERS = {
     "packet_length": 20,
     "inter_packet_gap": 21,
     "packet_rate": 22,
-    "protocol": 23,
-    "source_port": 24,
-    "destination_port": 25,
-    "source_address": 26,
-    "destination_address": 27,
     "packet_density": 28,
 }
 
@@ -225,22 +220,6 @@ def scale_to_midi(values, minimum=None, maximum=None):
     return np.rint(np.clip(scaled, 0, 127)).astype(int)
 
 
-def categories_to_midi(values):
-    categories = pd.Series(values).fillna("(missing)").astype(str)
-    unique_categories = sorted(categories.unique())
-    if len(unique_categories) <= 1:
-        return np.zeros(len(categories), dtype=int)
-
-    category_values = {
-        category: round(index * 127 / (len(unique_categories) - 1))
-        for index, category in enumerate(unique_categories)
-    }
-    return np.array(
-        [category_values[category] for category in categories],
-        dtype=int,
-    )
-
-
 def prepare_packet_controls(df, timeline_scale):
     ticks_per_second = BPM / 60 * TICKS_PER_BEAT
     packet_times = df["time_sec"].to_numpy(dtype=float)
@@ -249,6 +228,9 @@ def prepare_packet_controls(df, timeline_scale):
     ).astype(int)
 
     gaps = np.diff(packet_times, prepend=packet_times[0])
+    if len(gaps) > 1:
+        gaps[0] = float(np.median(gaps[1:]))
+    gap_values = 127 - scale_to_midi(gaps)
     window_starts = np.searchsorted(
         packet_times,
         packet_times - PACKET_RATE_WINDOW_SECONDS,
@@ -260,30 +242,12 @@ def prepare_packet_controls(df, timeline_scale):
         CONTROL_CHANGE_NUMBERS["packet_length"]: scale_to_midi(
             df["Length"].to_numpy(dtype=float)
         ),
-        CONTROL_CHANGE_NUMBERS["inter_packet_gap"]: scale_to_midi(gaps),
+        CONTROL_CHANGE_NUMBERS["inter_packet_gap"]: gap_values,
         CONTROL_CHANGE_NUMBERS["packet_rate"]: scale_to_midi(
             packet_rates, minimum=0
         ),
     }
-    missing_columns = []
-    if "Protocol" in df.columns:
-        controls[CONTROL_CHANGE_NUMBERS["protocol"]] = categories_to_midi(
-            df["Protocol"]
-        )
-    else:
-        missing_columns.append("Protocol (CC 23)")
-
-    if "Source" in df.columns:
-        controls[CONTROL_CHANGE_NUMBERS["source_address"]] = (
-            categories_to_midi(df["Source"])
-        )
-    else:
-        missing_columns.append("Source (CC 26)")
-
-    controls[CONTROL_CHANGE_NUMBERS["destination_address"]] = (
-        categories_to_midi(df["Destination"])
-    )
-    return packet_ticks, controls, missing_columns
+    return packet_ticks, controls
 
 
 def play_midi(
@@ -331,11 +295,7 @@ def play_midi(
         )
 
     note_events.sort(key=lambda event: (event[0], event[1]))
-    packet_ticks, packet_controls, missing_columns = prepare_packet_controls(
-        df, timeline_scale
-    )
-    for column in missing_columns:
-        print(f"  MIDI control changes skipped: CSV has no {column} column.")
+    packet_ticks, packet_controls = prepare_packet_controls(df, timeline_scale)
 
     port = open_output(output_port)
     active_notes = {}
@@ -585,12 +545,9 @@ def main(csv_file, midi_port=None):
             f"(approximately {TARGET_COMPOSITION_SECONDS} seconds)."
         )
         print(
-            "  CC 20: packet length; CC 21: inter-packet gap; "
-            "CC 22: one-second packet rate; CC 23: protocol; "
-            "CC 26: source address; CC 27: destination address; "
-            "CC 28: 10-second packet density."
+            "  CC 20: packet length; CC 21: inverse inter-packet gap; "
+            "CC 22: one-second packet rate; CC 28: 10-second packet density."
         )
-        print("  CC 24/25 for ports are omitted because the CSV has no port columns.")
         play_midi(
             note_ideas_by_layer,
             df,

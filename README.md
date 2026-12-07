@@ -20,6 +20,19 @@ Export the Wireshark capture as a CSV that includes these columns:
 - `Length` — packet length as a non-negative number
 - `Destination` — packet destination
 
+## Enable the macOS IAC MIDI bus
+
+1. Open **Audio MIDI Setup** (find it with Spotlight).
+2. Choose **Window → Show MIDI Studio**.
+3. Double-click **IAC Driver**.
+4. Check **Device is online**. The default **IAC Driver Bus 1** is the port
+   used in the run command below.
+5. In Reaktor's MIDI input settings, enable **IAC Driver Bus 1**. Open FM4 and
+   use MIDI Learn to assign the incoming control changes to its controls.
+
+The IAC Driver is a virtual MIDI connection on the Mac; no network MIDI
+software or external MIDI cable is needed.
+
 ## Run
 
 Pass the CSV path as the script's positional argument:
@@ -46,20 +59,16 @@ on channel 1:
 | CC | Packet property |
 | --- | --- |
 | 20 | Packet length |
-| 21 | Time since the previous packet |
+| 21 | Inverse time since the previous packet (shorter gap = higher value) |
 | 22 | Packet count in the preceding one-second window |
-| 23 | Protocol category |
-| 26 | Source address category |
-| 27 | Destination address category |
 | 28 | Packet density per ten-second window |
 
-CC 24 and CC 25 are reserved for source and destination ports; they are not sent
-because the current CSV does not contain port columns. Numeric properties are
-scaled to 0–127 over the capture. Protocols and addresses are assigned values
-based on their sorted categories. CC 28 carries the density value already
-written to `automation.csv`. In Reaktor, use MIDI Learn to bind each CC to an
-FM4 control. The control-change numbers are defined by
-`CONTROL_CHANGE_NUMBERS` in the script.
+Numeric properties are scaled to 0–127 over the capture. CC 28 carries the
+density value already written to `automation.csv`. A suggested FM4 MIDI Learn
+mapping is CC 20 to Operator 1 Out, CC 21 to LFO Rate, CC 22 to Amp Amt, and
+CC 28 to Chorus/Flanger Mix. These assignments keep packet-by-packet movement
+separate from the slower density automation. The control-change numbers are
+defined by `CONTROL_CHANGE_NUMBERS` in the script.
 
 List MIDI output ports Python can use with:
 
@@ -78,12 +87,11 @@ The script creates or overwrites:
 - `midi_layers/glitch.mid`
 - `automation.csv`
 
-The MIDI files can be loaded into a DAW or other MIDI-capable software. When
-`--midi-port` is provided, the script also plays the combined arrangement and
-sends packet-driven control changes to that port in real time; press Ctrl+C to
-stop playback. The automation CSV contains packet counts and scaled density
-values for each time window.
+The MIDI layer files and `automation.csv` are written for reference. When
+`--midi-port` is provided, the script plays the combined arrangement and sends
+packet-driven control changes to Reaktor in real time; press Ctrl+C to stop
+playback. The automation CSV contains packet counts and scaled density values
+for each time window.
 
-The script processes an exported capture; it does not stream packets live from
-Wireshark. Enable the IAC Driver in Audio MIDI Setup and select the same port
-as an input in Reaktor (or route it through a DAW).
+The script replays an exported capture; it does not stream packets live from
+Wireshark.
