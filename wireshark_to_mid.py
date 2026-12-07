@@ -42,6 +42,7 @@ CONTROL_CHANGE_NUMBERS = {
     "destination_port": 25,
     "source_address": 26,
     "destination_address": 27,
+    "packet_density": 28,
 }
 
 
@@ -285,7 +286,13 @@ def prepare_packet_controls(df, timeline_scale):
     return packet_ticks, controls, missing_columns
 
 
-def play_midi(note_ideas_by_layer, df, timeline_scale, output_port):
+def play_midi(
+    note_ideas_by_layer,
+    df,
+    timeline_scale,
+    automation,
+    output_port,
+):
     ticks_per_second = BPM / 60 * TICKS_PER_BEAT
     note_events = []
     for notes in note_ideas_by_layer:
@@ -308,6 +315,20 @@ def play_midi(note_ideas_by_layer, df, timeline_scale, output_port):
                     Message("note_off", note=note.pitch, velocity=0),
                 )
             )
+    for row in automation.itertuples(index=False):
+        tick = round(row.time_sec * ticks_per_second)
+        note_events.append(
+            (
+                tick,
+                1,
+                Message(
+                    "control_change",
+                    channel=MIDI_CHANNEL,
+                    control=CONTROL_CHANGE_NUMBERS["packet_density"],
+                    value=int(row.control_value_0_127),
+                ),
+            )
+        )
 
     note_events.sort(key=lambda event: (event[0], event[1]))
     packet_ticks, packet_controls, missing_columns = prepare_packet_controls(
@@ -361,15 +382,18 @@ def play_midi(note_ideas_by_layer, df, timeline_scale, output_port):
                 message = note_events[note_index][2]
                 port.send(message)
 
-                note_key = (message.channel, message.note)
-                if message.type == "note_on" and message.velocity > 0:
-                    active_notes[note_key] = active_notes.get(note_key, 0) + 1
-                elif message.type in ("note_off", "note_on"):
-                    remaining = active_notes.get(note_key, 0) - 1
-                    if remaining > 0:
-                        active_notes[note_key] = remaining
+                if message.type in ("note_on", "note_off"):
+                    note_key = (message.channel, message.note)
+                    if message.type == "note_on" and message.velocity > 0:
+                        active_notes[note_key] = (
+                            active_notes.get(note_key, 0) + 1
+                        )
                     else:
-                        active_notes.pop(note_key, None)
+                        remaining = active_notes.get(note_key, 0) - 1
+                        if remaining > 0:
+                            active_notes[note_key] = remaining
+                        else:
+                            active_notes.pop(note_key, None)
                 note_index += 1
     except KeyboardInterrupt:
         for (channel, pitch), count in active_notes.items():
@@ -563,10 +587,17 @@ def main(csv_file, midi_port=None):
         print(
             "  CC 20: packet length; CC 21: inter-packet gap; "
             "CC 22: one-second packet rate; CC 23: protocol; "
-            "CC 26: source address; CC 27: destination address."
+            "CC 26: source address; CC 27: destination address; "
+            "CC 28: 10-second packet density."
         )
         print("  CC 24/25 for ports are omitted because the CSV has no port columns.")
-        play_midi(note_ideas_by_layer, df, timeline_scale, midi_port)
+        play_midi(
+            note_ideas_by_layer,
+            df,
+            timeline_scale,
+            automation,
+            midi_port,
+        )
 
     print("Wireshark capture mapped to aligned MIDI layers")
     print(f"  Packets analyzed: {len(df):,}")
