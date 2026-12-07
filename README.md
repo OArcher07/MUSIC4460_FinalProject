@@ -76,6 +76,17 @@ List MIDI output ports Python can use with:
 python3 -c "import mido; print(mido.get_output_names())"
 ```
 
+To test a CC and bind it to one FM4 control, activate MIDI Learn for that
+control, then run the test for its CC. The program waits three seconds and
+alternates the value so you can see the control respond:
+
+```bash
+python3 wireshark_to_mid.py --midi-port "IAC Driver Bus 1" --learn-cc 20
+```
+
+Repeat with `--learn-cc 21`, `--learn-cc 22`, and `--learn-cc 28` for the other
+controls. After learning them, run the CSV playback command above.
+
 ## Output
 
 The script creates or overwrites:

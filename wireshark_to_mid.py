@@ -366,6 +366,28 @@ def play_midi(
         port.close()
 
 
+def test_midi_cc(output_port, control):
+    port = open_output(output_port)
+    try:
+        print(
+            f"Activate MIDI Learn for the FM4 control; sending CC {control} "
+            "in 3 seconds."
+        )
+        time.sleep(3)
+        for value in (0, 127, 0, 127):
+            port.send(
+                Message(
+                    "control_change",
+                    channel=MIDI_CHANNEL,
+                    control=control,
+                    value=value,
+                )
+            )
+            time.sleep(1)
+    finally:
+        port.close()
+
+
 def build_midi_layers(df):
     window_numbers = np.floor(
         df["time_sec"] / AUTOMATION_WINDOW_SECONDS
@@ -580,10 +602,29 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="Convert a Wireshark CSV capture into MIDI layers."
     )
-    parser.add_argument("csv_file", help="Path to the Wireshark CSV file.")
+    parser.add_argument(
+        "csv_file",
+        nargs="?",
+        help="Path to the Wireshark CSV file.",
+    )
     parser.add_argument(
         "--midi-port",
         help="Also play the arrangement through this MIDI output port.",
     )
+    parser.add_argument(
+        "--learn-cc",
+        type=int,
+        choices=tuple(CONTROL_CHANGE_NUMBERS.values()),
+        help="Send a test CC for Reaktor MIDI Learn (requires --midi-port).",
+    )
     args = parser.parse_args()
-    main(args.csv_file, args.midi_port)
+    if args.learn_cc is not None:
+        if args.csv_file:
+            parser.error("Do not provide a CSV file with --learn-cc.")
+        if not args.midi_port:
+            parser.error("--learn-cc requires --midi-port.")
+        test_midi_cc(args.midi_port, args.learn_cc)
+    else:
+        if not args.csv_file:
+            parser.error("Provide a CSV file unless using --learn-cc.")
+        main(args.csv_file, args.midi_port)
