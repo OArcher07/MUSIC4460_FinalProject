@@ -30,7 +30,7 @@ TICKS_PER_BEAT = 480
 AUTOMATION_WINDOW_SECONDS = 10
 PACKET_RATE_WINDOW_SECONDS = 1
 CONTROL_UPDATE_INTERVAL_SECONDS = 0.02
-CONTROL_SMOOTHING_SECONDS = 0.15
+CONTROL_SMOOTHING_SECONDS = 0.75
 TARGET_COMPOSITION_SECONDS = 150
 MIN_NOTE_SECONDS = 1.2
 MAX_NOTE_SECONDS = 3.6
@@ -317,6 +317,7 @@ def play_midi(
 
     port = open_output(output_port)
     active_notes = {}
+    progress_line_open = False
     try:
         start_time = time.monotonic()
         last_control_time = start_time
@@ -325,6 +326,7 @@ def play_midi(
         density_index = 0
         next_control_tick = 0
         control_end_sent = False
+        last_progress_percent = -1
         while (
             note_index < len(note_events)
             or packet_index < len(packet_ticks)
@@ -372,6 +374,19 @@ def play_midi(
                 for control, values in packet_controls.items():
                     target_values[control] = int(values[packet_index])
                 packet_index += 1
+                progress_percent = packet_index * 100 // len(packet_ticks)
+                if progress_percent != last_progress_percent:
+                    print(
+                        f"\rPacket progress: {packet_index:,}/"
+                        f"{len(packet_ticks):,} ({progress_percent}%)",
+                        end="",
+                        flush=True,
+                    )
+                    progress_line_open = True
+                    last_progress_percent = progress_percent
+                if packet_index == len(packet_ticks):
+                    print()
+                    progress_line_open = False
             elif event_type == "density":
                 target_values[density_control] = density_events[density_index][1]
                 density_index += 1
@@ -428,6 +443,8 @@ def play_midi(
                 )
         raise
     finally:
+        if progress_line_open:
+            print()
         port.close()
 
 

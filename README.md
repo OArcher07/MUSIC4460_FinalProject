@@ -53,6 +53,8 @@ To also play the generated arrangement through the macOS IAC MIDI port:
 python3 wireshark_to_mid.py wireshark.csv --midi-port "IAC Driver Bus 1"
 ```
 
+During playback, the CLI shows the number and percentage of packets processed.
+
 During port playback, packet properties are sent as MIDI Control Change messages
 on channel 1:
 
@@ -69,7 +71,7 @@ assigned in FM4: CC 61 to Operator 1 Out, CC 47 to LFO Rate, CC 40 to Amp Amt,
 and CC 4 to Chorus/Flanger Mix. These assignments keep packet-by-packet
 movement separate from the slower density automation. The control-change
 numbers are defined by `CONTROL_CHANGE_NUMBERS` in the script. During playback,
-all four controls are smoothed with a 150 ms time constant and sampled every
+all four controls are smoothed with a 750 ms time constant and sampled every
 20 ms. Playback keeps the original timeline and does not add a smoothing tail;
 change `CONTROL_SMOOTHING_SECONDS` or `CONTROL_UPDATE_INTERVAL_SECONDS` in the
 script to adjust the response.
