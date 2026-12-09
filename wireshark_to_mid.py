@@ -29,6 +29,8 @@ BPM = 120
 TICKS_PER_BEAT = 480
 AUTOMATION_WINDOW_SECONDS = 10
 PACKET_RATE_WINDOW_SECONDS = 1
+CONTROL_UPDATE_INTERVAL_SECONDS = 0.02
+CONTROL_SMOOTHING_SECONDS = 0.15
 TARGET_COMPOSITION_SECONDS = 150
 MIN_NOTE_SECONDS = 1.2
 MAX_NOTE_SECONDS = 3.6
@@ -258,6 +260,14 @@ def play_midi(
     output_port,
 ):
     ticks_per_second = BPM / 60 * TICKS_PER_BEAT
+    if CONTROL_UPDATE_INTERVAL_SECONDS <= 0:
+        raise ValueError("CONTROL_UPDATE_INTERVAL_SECONDS must be greater than zero.")
+    if CONTROL_SMOOTHING_SECONDS <= 0:
+        raise ValueError("CONTROL_SMOOTHING_SECONDS must be greater than zero.")
+
+    control_interval_ticks = max(
+        1, round(CONTROL_UPDATE_INTERVAL_SECONDS * ticks_per_second)
+    )
     note_events = []
     for notes in note_ideas_by_layer:
         for note in notes.itertuples(index=False):
@@ -279,31 +289,48 @@ def play_midi(
                     Message("note_off", note=note.pitch, velocity=0),
                 )
             )
-    for row in automation.itertuples(index=False):
-        tick = round(row.time_sec * ticks_per_second)
-        note_events.append(
-            (
-                tick,
-                1,
-                Message(
-                    "control_change",
-                    channel=MIDI_CHANNEL,
-                    control=CONTROL_CHANGE_NUMBERS["packet_density"],
-                    value=int(row.control_value_0_127),
-                ),
-            )
-        )
-
     note_events.sort(key=lambda event: (event[0], event[1]))
     packet_ticks, packet_controls = prepare_packet_controls(df, timeline_scale)
+    density_events = [
+        (
+            round(row.time_sec * ticks_per_second),
+            int(row.control_value_0_127),
+        )
+        for row in automation.itertuples(index=False)
+    ]
+    density_control = CONTROL_CHANGE_NUMBERS["packet_density"]
+    target_values = {
+        control: int(values[0]) for control, values in packet_controls.items()
+    }
+    target_values[density_control] = density_events[0][1] if density_events else 0
+    smoothed_values = {
+        control: float(value) for control, value in target_values.items()
+    }
+    last_sent_values = {}
+
+    final_event_tick = max(
+        note_events[-1][0] if note_events else 0,
+        int(packet_ticks[-1]) if len(packet_ticks) else 0,
+        density_events[-1][0] if density_events else 0,
+    )
+    playback_end_tick = final_event_tick
 
     port = open_output(output_port)
     active_notes = {}
     try:
         start_time = time.monotonic()
+        last_control_time = start_time
         note_index = 0
         packet_index = 0
-        while note_index < len(note_events) or packet_index < len(packet_ticks):
+        density_index = 0
+        next_control_tick = 0
+        control_end_sent = False
+        while (
+            note_index < len(note_events)
+            or packet_index < len(packet_ticks)
+            or density_index < len(density_events)
+            or not control_end_sent
+        ):
             next_note_tick = (
                 note_events[note_index][0]
                 if note_index < len(note_events)
@@ -314,30 +341,68 @@ def play_midi(
                 if packet_index < len(packet_ticks)
                 else None
             )
-            send_controls = (
-                next_packet_tick is not None
-                and (
-                    next_note_tick is None
-                    or next_packet_tick <= next_note_tick
-                )
+            next_density_tick = (
+                density_events[density_index][0]
+                if density_index < len(density_events)
+                else None
             )
-            tick = next_packet_tick if send_controls else next_note_tick
+            events = [
+                (tick, priority, event_type)
+                for tick, priority, event_type in (
+                    (next_packet_tick, 0, "packet"),
+                    (next_density_tick, 0, "density"),
+                    (next_note_tick, 1, "note"),
+                    (
+                        min(next_control_tick, playback_end_tick)
+                        if not control_end_sent
+                        else None,
+                        2,
+                        "control",
+                    ),
+                )
+                if tick is not None
+            ]
+            tick, _, event_type = min(events)
             deadline = start_time + tick / ticks_per_second
             delay = deadline - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
 
-            if send_controls:
+            if event_type == "packet":
                 for control, values in packet_controls.items():
-                    port.send(
-                        Message(
-                            "control_change",
-                            channel=MIDI_CHANNEL,
-                            control=control,
-                            value=int(values[packet_index]),
-                        )
-                    )
+                    target_values[control] = int(values[packet_index])
                 packet_index += 1
+            elif event_type == "density":
+                target_values[density_control] = density_events[density_index][1]
+                density_index += 1
+            elif event_type == "control":
+                now = time.monotonic()
+                elapsed = now - last_control_time
+                if elapsed > 0:
+                    alpha = 1 - np.exp(-elapsed / CONTROL_SMOOTHING_SECONDS)
+                    for control, target in target_values.items():
+                        smoothed_values[control] += alpha * (
+                            target - smoothed_values[control]
+                        )
+                for control, value in smoothed_values.items():
+                    midi_value = int(np.rint(np.clip(value, 0, 127)))
+                    if last_sent_values.get(control) != midi_value:
+                        port.send(
+                            Message(
+                                "control_change",
+                                channel=MIDI_CHANNEL,
+                                control=control,
+                                value=midi_value,
+                            )
+                        )
+                        last_sent_values[control] = midi_value
+                last_control_time = now
+                control_end_sent = tick >= playback_end_tick
+                next_control_tick = max(
+                    next_control_tick + control_interval_ticks,
+                    round((now - start_time) * ticks_per_second)
+                    + control_interval_ticks,
+                )
             else:
                 message = note_events[note_index][2]
                 port.send(message)
