@@ -23,6 +23,7 @@ OUTPUT_AUTOMATION = "automation.csv"
 
 # Take every Nth packet to create a manageable source for note ideas
 PACKET_SKIP = 50
+NOTE_VELOCITY_SCALE = 0.7
 
 # MIDI settings
 BPM = 120
@@ -123,10 +124,13 @@ def packet_to_pitch(length):
 
 
 def packet_to_velocity(length, max_length):
+    if not 0 < NOTE_VELOCITY_SCALE <= 1:
+        raise ValueError("NOTE_VELOCITY_SCALE must be greater than 0 and at most 1.")
     if max_length <= 0:
-        return 30
-    velocity = 30 + int((length / max_length) * 97)
-    return max(30, min(127, velocity))
+        velocity = 30
+    else:
+        velocity = 30 + int((length / max_length) * 97)
+    return max(1, min(127, round(velocity * NOTE_VELOCITY_SCALE)))
 
 
 def packet_to_duration(

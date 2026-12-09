@@ -75,6 +75,8 @@ all four controls are smoothed with a 750 ms time constant and sampled every
 20 ms. Playback keeps the original timeline and does not add a smoothing tail;
 change `CONTROL_SMOOTHING_SECONDS` or `CONTROL_UPDATE_INTERVAL_SECONDS` in the
 script to adjust the response.
+Note velocities are scaled to 70% by `NOTE_VELOCITY_SCALE`, preserving their
+relative differences while lowering the overall level.
 
 Before playback, the script analyzes the capture in ten-second windows and
 prints the detected snapshot sections. A burst of unique destinations selects
