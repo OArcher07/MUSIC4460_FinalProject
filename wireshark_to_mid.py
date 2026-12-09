@@ -24,6 +24,7 @@ OUTPUT_AUTOMATION = "automation.csv"
 # Take every Nth packet to create a manageable source for note ideas
 PACKET_SKIP = 50
 NOTE_VELOCITY_SCALE = 0.7
+NETWORK_COLLAPSE_VELOCITY_SCALE = 0.2
 
 # MIDI settings
 BPM = 120
@@ -131,14 +132,19 @@ def packet_to_pitch(length):
         return 60
 
 
-def packet_to_velocity(length, max_length):
+def packet_to_velocity(length, max_length, section_scale=1.0):
     if not 0 < NOTE_VELOCITY_SCALE <= 1:
         raise ValueError("NOTE_VELOCITY_SCALE must be greater than 0 and at most 1.")
+    if not 0 < section_scale <= 1:
+        raise ValueError("section_scale must be greater than 0 and at most 1.")
     if max_length <= 0:
         velocity = 30
     else:
         velocity = 30 + int((length / max_length) * 97)
-    return max(1, min(127, round(velocity * NOTE_VELOCITY_SCALE)))
+    return max(
+        1,
+        min(127, round(velocity * NOTE_VELOCITY_SCALE * section_scale)),
+    )
 
 
 def packet_to_duration(
@@ -179,6 +185,7 @@ def write_midi(
     max_length,
     min_duration,
     max_duration,
+    snapshot_sections,
 ):
     # A Mido file holds one or more tracks; ticks_per_beat sets their timing resolution.
     midi = MidiFile(ticks_per_beat=TICKS_PER_BEAT)
@@ -189,9 +196,23 @@ def write_midi(
 
     events = []
     note_ideas = []
+    collapse_windows = {
+        window
+        for section in snapshot_sections
+        if section["snapshot"] == "network_collapse"
+        for window in range(section["start_window"], section["end_window"])
+    }
     for row in notes_df.itertuples(index=False):
         pitch = packet_to_pitch(row.Length)
-        velocity = packet_to_velocity(row.Length, max_length)
+        capture_window = int(
+            np.floor(row.time_sec / AUTOMATION_WINDOW_SECONDS)
+        )
+        section_scale = (
+            NETWORK_COLLAPSE_VELOCITY_SCALE
+            if capture_window in collapse_windows
+            else 1.0
+        )
+        velocity = packet_to_velocity(row.Length, max_length, section_scale)
         duration = packet_to_duration(
             row.Length, max_length, min_duration, max_duration
         )
@@ -663,12 +684,15 @@ def identify_snapshot_sections(df, timeline_scale):
         end_time = (window + 1) * AUTOMATION_WINDOW_SECONDS * timeline_scale
         if sections and sections[-1]["snapshot"] == snapshot:
             sections[-1]["end_time_sec"] = end_time
+            sections[-1]["end_window"] = window + 1
         else:
             sections.append(
                 {
                     "snapshot": snapshot,
                     "start_time_sec": start_time,
                     "end_time_sec": end_time,
+                    "start_window": window,
+                    "end_window": window + 1,
                 }
             )
 
@@ -821,6 +845,7 @@ def main(csv_file, midi_port=None):
             max_length,
             layer["min_duration"],
             layer["max_duration"],
+            snapshot_sections,
         )
         note_ideas_by_layer.append(note_ideas)
         layer_summaries.append(
