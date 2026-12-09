@@ -76,6 +76,15 @@ all four controls are smoothed with a 750 ms time constant and sampled every
 change `CONTROL_SMOOTHING_SECONDS` or `CONTROL_UPDATE_INTERVAL_SECONDS` in the
 script to adjust the response.
 
+Before playback, the script analyzes the capture in ten-second windows and
+prints the detected snapshot sections. A burst of unique destinations selects
+**Port scan**; otherwise, unusually high packet counts select **Network
+intrusion**, low or zero counts select **Network collapse**, and other windows
+select **Normal traffic**. The initial **Init** snapshot is sent before the
+section changes. Snapshot slots 108–112 are sent as MIDI Program Change values
+107–111 because Mido uses zero-based program numbers. Reaktor must be configured
+to respond to Program Change messages.
+
 List MIDI output ports Python can use with:
 
 ```bash

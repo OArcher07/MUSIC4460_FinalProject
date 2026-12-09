@@ -41,6 +41,21 @@ CONTROL_CHANGE_NUMBERS = {
     "packet_rate": 40,
     "packet_density": 4,
 }
+SNAPSHOT_PRESETS = {
+    "init": {"slot": 108, "program": 107, "name": "Init"},
+    "port_scan": {"slot": 109, "program": 108, "name": "Port scan"},
+    "normal_traffic": {"slot": 110, "program": 109, "name": "Normal traffic"},
+    "network_intrusion": {
+        "slot": 111,
+        "program": 110,
+        "name": "Network intrusion",
+    },
+    "network_collapse": {
+        "slot": 112,
+        "program": 111,
+        "name": "Network collapse",
+    },
+}
 
 
 def load_capture(path):
@@ -258,6 +273,7 @@ def play_midi(
     timeline_scale,
     automation,
     output_port,
+    snapshot_sections,
 ):
     ticks_per_second = BPM / 60 * TICKS_PER_BEAT
     if CONTROL_UPDATE_INTERVAL_SECONDS <= 0:
@@ -298,6 +314,13 @@ def play_midi(
         )
         for row in automation.itertuples(index=False)
     ]
+    snapshot_events = [
+        (
+            round(section["start_time_sec"] * ticks_per_second),
+            SNAPSHOT_PRESETS[section["snapshot"]]["program"],
+        )
+        for section in snapshot_sections
+    ]
     density_control = CONTROL_CHANGE_NUMBERS["packet_density"]
     target_values = {
         control: int(values[0]) for control, values in packet_controls.items()
@@ -312,6 +335,7 @@ def play_midi(
         note_events[-1][0] if note_events else 0,
         int(packet_ticks[-1]) if len(packet_ticks) else 0,
         density_events[-1][0] if density_events else 0,
+        snapshot_events[-1][0] if snapshot_events else 0,
     )
     playback_end_tick = final_event_tick
 
@@ -319,11 +343,19 @@ def play_midi(
     active_notes = {}
     progress_line_open = False
     try:
+        port.send(
+            Message(
+                "program_change",
+                channel=MIDI_CHANNEL,
+                program=SNAPSHOT_PRESETS["init"]["program"],
+            )
+        )
         start_time = time.monotonic()
         last_control_time = start_time
         note_index = 0
         packet_index = 0
         density_index = 0
+        snapshot_index = 0
         next_control_tick = 0
         control_end_sent = False
         last_progress_percent = -1
@@ -331,6 +363,7 @@ def play_midi(
             note_index < len(note_events)
             or packet_index < len(packet_ticks)
             or density_index < len(density_events)
+            or snapshot_index < len(snapshot_events)
             or not control_end_sent
         ):
             next_note_tick = (
@@ -348,17 +381,23 @@ def play_midi(
                 if density_index < len(density_events)
                 else None
             )
+            next_snapshot_tick = (
+                snapshot_events[snapshot_index][0]
+                if snapshot_index < len(snapshot_events)
+                else None
+            )
             events = [
                 (tick, priority, event_type)
                 for tick, priority, event_type in (
                     (next_packet_tick, 0, "packet"),
                     (next_density_tick, 0, "density"),
-                    (next_note_tick, 1, "note"),
+                    (next_snapshot_tick, 1, "snapshot"),
+                    (next_note_tick, 2, "note"),
                     (
                         min(next_control_tick, playback_end_tick)
                         if not control_end_sent
                         else None,
-                        2,
+                        3,
                         "control",
                     ),
                 )
@@ -390,6 +429,15 @@ def play_midi(
             elif event_type == "density":
                 target_values[density_control] = density_events[density_index][1]
                 density_index += 1
+            elif event_type == "snapshot":
+                port.send(
+                    Message(
+                        "program_change",
+                        channel=MIDI_CHANNEL,
+                        program=snapshot_events[snapshot_index][1],
+                    )
+                )
+                snapshot_index += 1
             elif event_type == "control":
                 now = time.monotonic()
                 elapsed = now - last_control_time
@@ -470,7 +518,7 @@ def test_midi_cc(output_port, control):
         port.close()
 
 
-def build_midi_layers(df):
+def analyze_capture_windows(df):
     window_numbers = np.floor(
         df["time_sec"] / AUTOMATION_WINDOW_SECONDS
     ).astype(int)
@@ -489,23 +537,77 @@ def build_midi_layers(df):
 
     volume_cutoff = metrics["packet_count"].quantile(0.75)
     quiet_cutoff = metrics["packet_count"].quantile(0.25)
+    median_packet_count = metrics["packet_count"].median()
     destination_median = metrics["unique_destinations"].median()
     destination_mad = (
         metrics["unique_destinations"] - destination_median
     ).abs().median()
-    if destination_mad == 0:
-        destination_cutoff = destination_median * 1.5
-    else:
-        destination_cutoff = destination_median + 3 * destination_mad
+    destination_cutoff = (
+        destination_median * 1.5
+        if destination_mad == 0
+        else destination_median + 3 * destination_mad
+    )
+    return (
+        metrics,
+        volume_cutoff,
+        quiet_cutoff,
+        median_packet_count,
+        destination_cutoff,
+    )
 
-    volume_spike_windows = metrics.index[
-        metrics["packet_count"] >= volume_cutoff
-    ]
-    quiet_windows = metrics.index[metrics["packet_count"] <= quiet_cutoff]
-    destination_burst_windows = metrics.index[
-        metrics["unique_destinations"] > destination_cutoff
-    ]
 
+def identify_snapshot_sections(df, timeline_scale):
+    (
+        metrics,
+        volume_cutoff,
+        quiet_cutoff,
+        median_packet_count,
+        destination_cutoff,
+    ) = analyze_capture_windows(df)
+    sections = []
+
+    for window, row in metrics.iterrows():
+        packet_count = int(row.packet_count)
+        if row.unique_destinations > destination_cutoff:
+            snapshot = "port_scan"
+        elif (
+            packet_count >= volume_cutoff
+            and packet_count > median_packet_count
+        ):
+            snapshot = "network_intrusion"
+        elif (
+            packet_count == 0
+            or (
+                packet_count <= quiet_cutoff
+                and packet_count < median_packet_count
+            )
+        ):
+            snapshot = "network_collapse"
+        else:
+            snapshot = "normal_traffic"
+
+        start_time = window * AUTOMATION_WINDOW_SECONDS * timeline_scale
+        end_time = (window + 1) * AUTOMATION_WINDOW_SECONDS * timeline_scale
+        if sections and sections[-1]["snapshot"] == snapshot:
+            sections[-1]["end_time_sec"] = end_time
+        else:
+            sections.append(
+                {
+                    "snapshot": snapshot,
+                    "start_time_sec": start_time,
+                    "end_time_sec": end_time,
+                }
+            )
+
+    if sections:
+        sections[-1]["end_time_sec"] = max(
+            sections[-1]["start_time_sec"],
+            float(df["time_sec"].max()) * timeline_scale,
+        )
+    return sections
+
+
+def build_midi_layers(df):
     return [
         {
             "label": "Pad Layer",
@@ -615,6 +717,21 @@ def main(csv_file, midi_port=None):
     df = load_capture(csv_file)
     layers = build_midi_layers(df)
     timeline_scale = calculate_timeline_scale(layers)
+    snapshot_sections = identify_snapshot_sections(df, timeline_scale)
+
+    def format_time(seconds):
+        minutes = int(seconds // 60)
+        return f"{minutes:02d}:{seconds % 60:05.2f}"
+
+    print("Detected snapshot sections:")
+    for section in snapshot_sections:
+        preset = SNAPSHOT_PRESETS[section["snapshot"]]
+        print(
+            f"  {format_time(section['start_time_sec'])}-"
+            f"{format_time(section['end_time_sec'])}: {preset['name']} "
+            f"(snapshot {preset['slot']}, MIDI program {preset['program']})"
+        )
+
     os.makedirs(OUTPUT_MIDI_DIRECTORY, exist_ok=True)
     max_length = float(df["Length"].max())
     layer_summaries = []
@@ -658,6 +775,7 @@ def main(csv_file, midi_port=None):
             timeline_scale,
             automation,
             midi_port,
+            snapshot_sections,
         )
 
     print("Wireshark capture mapped to aligned MIDI layers")
