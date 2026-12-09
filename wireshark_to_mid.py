@@ -25,6 +25,9 @@ OUTPUT_AUTOMATION = "automation.csv"
 PACKET_SKIP = 50
 NOTE_VELOCITY_SCALE = 0.7
 NETWORK_COLLAPSE_VELOCITY_SCALE = 0.2
+DURATION_SIZE_CURVE_POWER = 2.0
+NOTE_TIMING_JITTER_SECONDS = 0.05
+NOTE_TIMING_JITTER_SEED = 42
 
 # MIDI settings
 BPM = 120
@@ -156,6 +159,7 @@ def packet_to_duration(
     if max_length <= 0:
         return min_duration
     size_position = np.log1p(length) / np.log1p(max_length)
+    size_position **= DURATION_SIZE_CURVE_POWER
     return min_duration + size_position * (max_duration - min_duration)
 
 
@@ -186,7 +190,13 @@ def write_midi(
     min_duration,
     max_duration,
     snapshot_sections,
+    timing_seed,
 ):
+    if DURATION_SIZE_CURVE_POWER <= 0:
+        raise ValueError("DURATION_SIZE_CURVE_POWER must be greater than zero.")
+    if NOTE_TIMING_JITTER_SECONDS < 0:
+        raise ValueError("NOTE_TIMING_JITTER_SECONDS cannot be negative.")
+
     # A Mido file holds one or more tracks; ticks_per_beat sets their timing resolution.
     midi = MidiFile(ticks_per_beat=TICKS_PER_BEAT)
     track = MidiTrack()
@@ -196,6 +206,7 @@ def write_midi(
 
     events = []
     note_ideas = []
+    rng = np.random.default_rng(timing_seed)
     collapse_windows = {
         window
         for section in snapshot_sections
@@ -216,7 +227,14 @@ def write_midi(
         duration = packet_to_duration(
             row.Length, max_length, min_duration, max_duration
         )
-        note_time = row.time_sec * timeline_scale
+        jitter = rng.uniform(
+            -NOTE_TIMING_JITTER_SECONDS,
+            NOTE_TIMING_JITTER_SECONDS,
+        )
+        note_time = min(
+            max(0, row.time_sec * timeline_scale + jitter),
+            TARGET_COMPOSITION_SECONDS - duration,
+        )
         start_tick = round(note_time * BPM / 60 * TICKS_PER_BEAT)
         end_tick = round(
             (note_time + duration) * BPM / 60 * TICKS_PER_BEAT
@@ -833,7 +851,7 @@ def main(csv_file, midi_port=None):
     max_length = float(df["Length"].max())
     layer_summaries = []
     note_ideas_by_layer = []
-    for layer in layers:
+    for layer_index, layer in enumerate(layers):
         notes_df = layer["packets"].iloc[::layer["packet_skip"]]
         output_path = os.path.join(
             OUTPUT_MIDI_DIRECTORY, layer["filename"]
@@ -846,6 +864,7 @@ def main(csv_file, midi_port=None):
             layer["min_duration"],
             layer["max_duration"],
             snapshot_sections,
+            NOTE_TIMING_JITTER_SEED + layer_index,
         )
         note_ideas_by_layer.append(note_ideas)
         layer_summaries.append(

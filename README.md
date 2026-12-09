@@ -79,6 +79,10 @@ Note velocities are scaled to 70% by `NOTE_VELOCITY_SCALE`, preserving their
 relative differences while lowering the overall level. Notes in detected
 Network collapse sections receive an additional 20% scale from
 `NETWORK_COLLAPSE_VELOCITY_SCALE`.
+Note duration responds more strongly to packet size through
+`DURATION_SIZE_CURVE_POWER` (2.0), and onset times receive reproducible jitter
+of up to 50 ms through `NOTE_TIMING_JITTER_SECONDS`. Set the jitter to zero to
+disable it.
 
 Before playback, the script analyzes the capture in ten-second windows and
 prints the detected snapshot sections. A burst of unique destinations selects
