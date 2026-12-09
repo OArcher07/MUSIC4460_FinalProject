@@ -317,7 +317,7 @@ def play_midi(
     snapshot_events = [
         (
             round(section["start_time_sec"] * ticks_per_second),
-            SNAPSHOT_PRESETS[section["snapshot"]]["program"],
+            section["snapshot"],
         )
         for section in snapshot_sections
     ]
@@ -343,12 +343,18 @@ def play_midi(
     active_notes = {}
     progress_line_open = False
     try:
+        initial_preset = SNAPSHOT_PRESETS["init"]
         port.send(
             Message(
                 "program_change",
                 channel=MIDI_CHANNEL,
-                program=SNAPSHOT_PRESETS["init"]["program"],
+                program=initial_preset["program"],
             )
+        )
+        print(
+            f"Using {initial_preset['name']} snapshot "
+            f"(slot {initial_preset['slot']}, "
+            f"MIDI program {initial_preset['program']})"
         )
         start_time = time.monotonic()
         last_control_time = start_time
@@ -430,12 +436,25 @@ def play_midi(
                 target_values[density_control] = density_events[density_index][1]
                 density_index += 1
             elif event_type == "snapshot":
+                snapshot_name = snapshot_events[snapshot_index][1]
+                preset = SNAPSHOT_PRESETS[snapshot_name]
                 port.send(
                     Message(
                         "program_change",
                         channel=MIDI_CHANNEL,
-                        program=snapshot_events[snapshot_index][1],
+                        program=preset["program"],
                     )
+                )
+                if progress_line_open:
+                    print()
+                    progress_line_open = False
+                elapsed = tick / ticks_per_second
+                minutes = int(elapsed // 60)
+                print(
+                    f"{minutes:02d}:{elapsed % 60:05.2f} - Using "
+                    f"{preset['name']} snapshot "
+                    f"(slot {preset['slot']}, "
+                    f"MIDI program {preset['program']})"
                 )
                 snapshot_index += 1
             elif event_type == "control":

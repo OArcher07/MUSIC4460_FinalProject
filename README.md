@@ -84,6 +84,8 @@ select **Normal traffic**. The initial **Init** snapshot is sent before the
 section changes. Snapshot slots 108–112 are sent as MIDI Program Change values
 107–111 because Mido uses zero-based program numbers. Reaktor must be configured
 to respond to Program Change messages.
+The CLI also reports the active snapshot and MIDI program number as playback
+switches sections.
 
 List MIDI output ports Python can use with:
 
