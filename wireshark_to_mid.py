@@ -32,6 +32,8 @@ AUTOMATION_WINDOW_SECONDS = 10
 PACKET_RATE_WINDOW_SECONDS = 1
 CONTROL_UPDATE_INTERVAL_SECONDS = 0.02
 CONTROL_SMOOTHING_SECONDS = 0.75
+CONTROL_STATUS_INTERVAL_SECONDS = 1.0
+PROGRAM_CHANGE_PAUSE_SECONDS = 0.2
 TARGET_COMPOSITION_SECONDS = 150
 MIN_NOTE_SECONDS = 1.2
 MAX_NOTE_SECONDS = 3.6
@@ -41,6 +43,12 @@ CONTROL_CHANGE_NUMBERS = {
     "inter_packet_gap": 47,
     "packet_rate": 40,
     "packet_density": 4,
+}
+CONTROL_NAMES = {
+    CONTROL_CHANGE_NUMBERS["packet_length"]: "Packet length",
+    CONTROL_CHANGE_NUMBERS["inter_packet_gap"]: "Inter-packet gap",
+    CONTROL_CHANGE_NUMBERS["packet_rate"]: "Packet rate",
+    CONTROL_CHANGE_NUMBERS["packet_density"]: "Packet density",
 }
 SNAPSHOT_PRESETS = {
     "init": {"slot": 108, "program": 107, "name": "Init"},
@@ -284,6 +292,10 @@ def play_midi(
         raise ValueError("CONTROL_UPDATE_INTERVAL_SECONDS must be greater than zero.")
     if CONTROL_SMOOTHING_SECONDS <= 0:
         raise ValueError("CONTROL_SMOOTHING_SECONDS must be greater than zero.")
+    if CONTROL_STATUS_INTERVAL_SECONDS <= 0:
+        raise ValueError("CONTROL_STATUS_INTERVAL_SECONDS must be greater than zero.")
+    if PROGRAM_CHANGE_PAUSE_SECONDS < 0:
+        raise ValueError("PROGRAM_CHANGE_PAUSE_SECONDS cannot be negative.")
 
     control_interval_ticks = max(
         1, round(CONTROL_UPDATE_INTERVAL_SECONDS * ticks_per_second)
@@ -334,6 +346,7 @@ def play_midi(
         control: float(value) for control, value in target_values.items()
     }
     last_sent_values = {}
+    pending_control_values = {}
 
     final_event_tick = max(
         note_events[-1][0] if note_events else 0,
@@ -362,6 +375,7 @@ def play_midi(
         )
         start_time = time.monotonic()
         last_control_time = start_time
+        last_control_report_time = start_time
         note_index = 0
         packet_index = 0
         density_index = 0
@@ -442,6 +456,19 @@ def play_midi(
             elif event_type == "snapshot":
                 snapshot_name = snapshot_events[snapshot_index][1]
                 preset = SNAPSHOT_PRESETS[snapshot_name]
+                pause_started = time.monotonic()
+                for (channel, pitch), count in active_notes.items():
+                    for _ in range(count):
+                        port.send(
+                            Message(
+                                "note_off",
+                                channel=channel,
+                                note=pitch,
+                                velocity=0,
+                            )
+                        )
+                active_notes.clear()
+                time.sleep(PROGRAM_CHANGE_PAUSE_SECONDS / 2)
                 port.send(
                     Message(
                         "program_change",
@@ -449,6 +476,8 @@ def play_midi(
                         program=preset["program"],
                     )
                 )
+                time.sleep(PROGRAM_CHANGE_PAUSE_SECONDS / 2)
+                start_time += time.monotonic() - pause_started
                 if progress_line_open:
                     print()
                     progress_line_open = False
@@ -482,8 +511,29 @@ def play_midi(
                             )
                         )
                         last_sent_values[control] = midi_value
+                        pending_control_values[control] = midi_value
                 last_control_time = now
                 control_end_sent = tick >= playback_end_tick
+                if pending_control_values and (
+                    now - last_control_report_time
+                    >= CONTROL_STATUS_INTERVAL_SECONDS
+                    or control_end_sent
+                ):
+                    if progress_line_open:
+                        print()
+                        progress_line_open = False
+                    changes = ", ".join(
+                        f"{CONTROL_NAMES[control]}={value}"
+                        for control, value in pending_control_values.items()
+                    )
+                    elapsed = tick / ticks_per_second
+                    minutes = int(elapsed // 60)
+                    print(
+                        f"{minutes:02d}:{elapsed % 60:05.2f} - "
+                        f"Dial changes: {changes}"
+                    )
+                    pending_control_values.clear()
+                    last_control_report_time = now
                 next_control_tick = max(
                     next_control_tick + control_interval_ticks,
                     round((now - start_time) * ticks_per_second)

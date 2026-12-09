@@ -87,7 +87,10 @@ section changes. Snapshot slots 108–112 are sent as MIDI Program Change values
 107–111 because Mido uses zero-based program numbers. Reaktor must be configured
 to respond to Program Change messages.
 The CLI also reports the active snapshot and MIDI program number as playback
-switches sections.
+switches sections, and reports changed dial values at most once per second.
+At each section change, active notes are released and a 200 ms silent pause
+surrounds the Program Change; playback timing resumes after the pause so
+scheduled events do not bunch up.
 
 List MIDI output ports Python can use with:
 
