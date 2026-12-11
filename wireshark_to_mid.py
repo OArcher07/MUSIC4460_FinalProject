@@ -23,11 +23,16 @@ OUTPUT_AUTOMATION = "automation.csv"
 
 # Take every Nth packet to create a manageable source for note ideas
 PACKET_SKIP = 50
-NOTE_VELOCITY_SCALE = 0.7
+NOTE_VELOCITY_SCALE = 0.5
 NETWORK_COLLAPSE_VELOCITY_SCALE = 0.2
 DURATION_SIZE_CURVE_POWER = 2.0
 NOTE_TIMING_JITTER_SECONDS = 0.05
 NOTE_TIMING_JITTER_SEED = 42
+BREATH_MAX_NOTE_DROP = 0.4
+BREATH_MAX_VELOCITY_REDUCTION = 0.35
+BREATH_EVENT_TAIL_SECONDS = 1.5
+BREATH_SNAPSHOT_WINDOW_SECONDS = 2.0
+BREATH_SMOOTHING_SECONDS = 0.35
 SLOW_SECTION_STRETCH_FACTOR = 1.5
 
 # MIDI settings
@@ -187,6 +192,121 @@ def packet_to_duration(
     return min_duration + size_position * (max_duration - min_duration)
 
 
+def build_breath_curve(
+    df,
+    automation,
+    timeline_scale,
+    snapshot_sections,
+    slow_windows,
+    target_end_time,
+):
+    if (
+        BREATH_EVENT_TAIL_SECONDS <= 0
+        or BREATH_SNAPSHOT_WINDOW_SECONDS <= 0
+        or BREATH_SMOOTHING_SECONDS <= 0
+    ):
+        raise ValueError("Breath timing settings must be greater than zero.")
+    sample_interval = 0.1
+    ticks_per_second = BPM / 60 * TICKS_PER_BEAT
+    packet_ticks, packet_controls = prepare_packet_controls(
+        df, timeline_scale, slow_windows
+    )
+    packet_times = packet_ticks / ticks_per_second
+    capture_end_time = float(
+        stretch_capture_times(
+            [float(df["time_sec"].max())],
+            timeline_scale,
+            slow_windows,
+        )[0]
+    )
+    automation_times = automation["time_sec"].to_numpy(dtype=float)
+    snapshot_times = np.array(
+        [section["start_time_sec"] for section in snapshot_sections],
+        dtype=float,
+    )
+    curve_end_time = max(
+        float(packet_times[-1]) if len(packet_times) else 0,
+        float(automation_times[-1]) if len(automation_times) else 0,
+        float(snapshot_times[-1]) if len(snapshot_times) else 0,
+        target_end_time,
+    )
+    curve_end_time += 3 * max(
+        BREATH_EVENT_TAIL_SECONDS,
+        BREATH_SNAPSHOT_WINDOW_SECONDS,
+        BREATH_SMOOTHING_SECONDS,
+    )
+    sample_times = np.arange(0, curve_end_time + sample_interval, sample_interval)
+    breath = np.zeros(len(sample_times), dtype=float)
+
+    if len(automation_times) > 1:
+        density_values = automation["control_value_0_127"].to_numpy(dtype=float)
+        lower_density, upper_density = np.quantile(
+            density_values, [0.75, 0.95]
+        )
+        if upper_density > lower_density:
+            density_at_samples = np.interp(
+                sample_times,
+                automation_times,
+                density_values,
+                left=density_values[0],
+                right=density_values[-1],
+            )
+            density_at_samples[sample_times > capture_end_time] = 0
+            density_breath = np.clip(
+                (density_at_samples - lower_density)
+                / (upper_density - lower_density),
+                0,
+                1,
+            )
+            breath = np.maximum(breath, density_breath)
+
+    if len(packet_times) > 1 and packet_controls:
+        largest_changes = np.zeros(len(packet_times) - 1, dtype=float)
+        for values in packet_controls.values():
+            largest_changes = np.maximum(
+                largest_changes,
+                np.abs(np.diff(np.asarray(values, dtype=float))),
+            )
+        packet_gaps = np.diff(packet_times)
+        change_strengths = (
+            np.clip(largest_changes / 48, 0, 1)
+            * np.clip(0.5 / np.maximum(packet_gaps, 0.001), 0, 1)
+        )
+        change_samples = np.zeros(len(sample_times), dtype=float)
+        sample_indexes = np.searchsorted(sample_times, packet_times[1:])
+        sample_indexes = np.clip(sample_indexes, 0, len(sample_times) - 1)
+        np.maximum.at(change_samples, sample_indexes, change_strengths)
+
+        decay = np.exp(-sample_interval / BREATH_EVENT_TAIL_SECONDS)
+        recent_change = 0.0
+        for index, event_strength in enumerate(change_samples):
+            recent_change = max(event_strength, recent_change * decay)
+            breath[index] = max(breath[index], recent_change)
+
+    for snapshot_time in snapshot_times:
+        snapshot_breath = np.exp(
+            -np.abs(sample_times - snapshot_time)
+            / BREATH_SNAPSHOT_WINDOW_SECONDS
+        )
+        breath = np.maximum(breath, snapshot_breath)
+
+    smoothing_radius = max(
+        1, int(np.ceil(3 * BREATH_SMOOTHING_SECONDS / sample_interval))
+    )
+    offsets = np.arange(-smoothing_radius, smoothing_radius + 1) * sample_interval
+    smoothing_kernel = np.exp(
+        -0.5 * (offsets / BREATH_SMOOTHING_SECONDS) ** 2
+    )
+    smoothing_kernel /= smoothing_kernel.sum()
+    padded_breath = np.pad(
+        breath, smoothing_radius, mode="edge"
+    )
+    smoothed_breath = np.convolve(
+        padded_breath, smoothing_kernel, mode="valid"
+    )
+    return sample_times, np.clip(smoothed_breath, 0, 1)
+
+
 def calculate_timeline_scale(layers):
     sampled_layers = [
         layer["packets"].iloc[::layer["packet_skip"]]
@@ -217,11 +337,18 @@ def write_midi(
     timing_seed,
     slow_windows,
     target_end_time,
+    breath_curve,
 ):
     if DURATION_SIZE_CURVE_POWER <= 0:
         raise ValueError("DURATION_SIZE_CURVE_POWER must be greater than zero.")
     if NOTE_TIMING_JITTER_SECONDS < 0:
         raise ValueError("NOTE_TIMING_JITTER_SECONDS cannot be negative.")
+    if not 0 <= BREATH_MAX_NOTE_DROP <= 1:
+        raise ValueError("BREATH_MAX_NOTE_DROP must be between 0 and 1.")
+    if not 0 <= BREATH_MAX_VELOCITY_REDUCTION <= 1:
+        raise ValueError(
+            "BREATH_MAX_VELOCITY_REDUCTION must be between 0 and 1."
+        )
 
     # A Mido file holds one or more tracks; ticks_per_beat sets their timing resolution.
     midi = MidiFile(ticks_per_beat=TICKS_PER_BEAT)
@@ -283,6 +410,18 @@ def write_midi(
         note_time = min(
             max(window_start, float(playback_note_time) + jitter),
             max(window_start, window_end - 60 / (BPM * TICKS_PER_BEAT)),
+        )
+        breath_level = float(
+            np.interp(note_time, breath_curve[0], breath_curve[1])
+        )
+        if rng.random() < BREATH_MAX_NOTE_DROP * breath_level:
+            continue
+        velocity = max(
+            1,
+            round(
+                velocity
+                * (1 - BREATH_MAX_VELOCITY_REDUCTION * breath_level)
+            ),
         )
         start_tick = round(note_time * BPM / 60 * TICKS_PER_BEAT)
         end_tick = round(
@@ -1035,6 +1174,17 @@ def main(csv_file, midi_port=None, play=False):
 
     os.makedirs(OUTPUT_MIDI_DIRECTORY, exist_ok=True)
     max_length = float(df["Length"].max())
+    automation = write_automation(
+        df, OUTPUT_AUTOMATION, timeline_scale, slow_windows
+    )
+    breath_curve = build_breath_curve(
+        df,
+        automation,
+        timeline_scale,
+        snapshot_sections,
+        slow_windows,
+        target_end_time,
+    )
     layer_summaries = []
     note_ideas_by_layer = []
     for layer_index, layer in enumerate(layers):
@@ -1053,6 +1203,7 @@ def main(csv_file, midi_port=None, play=False):
             NOTE_TIMING_JITTER_SEED + layer_index,
             slow_windows,
             target_end_time,
+            breath_curve,
         )
         note_ideas_by_layer.append(note_ideas)
         layer_summaries.append(
@@ -1064,9 +1215,6 @@ def main(csv_file, midi_port=None, play=False):
             )
         )
 
-    automation = write_automation(
-        df, OUTPUT_AUTOMATION, timeline_scale, slow_windows
-    )
     if midi_port or play:
         layer_ports = resolve_layer_ports(layer_labels, midi_port)
         print(

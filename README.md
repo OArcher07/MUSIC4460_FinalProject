@@ -83,8 +83,8 @@ density value already written to `automation.csv`. These are the CC numbers
 assigned in FM4: CC 61 to Operator 1 Out, CC 47 to LFO Rate, CC 40 to Amp Amt,
 and CC 4 to Chorus/Flanger Mix. These assignments keep packet-by-packet
 movement separate from the slower density automation. The control-change
-numbers are defined by `CONTROL_CHANGE_NUMBERS` in the script. All four
-controls are sent to both buses and sampled every 20 ms. Smoothing is
+numbers are defined by `CONTROL_CHANGE_NUMBERS` in the script. With `--play`,
+all four controls are sent to both buses and sampled every 20 ms. Smoothing is
 independent per bus: 2.5 seconds on Bus 1 and 1 second on Bus 2. These values
 are set in `PORT_SETTINGS`; change them there to adjust each instance's
 response. CC smoothing does not add a playback tail.
@@ -99,6 +99,15 @@ disable it. Ten-second windows with packet counts below the capture median are
 stretched by `SLOW_SECTION_STRETCH_FACTOR` (1.5x): notes in those windows last
 longer, and the timing of notes, controls, automation, and snapshot changes is
 expanded together. This can make the composition longer than 150 seconds.
+
+The arrangement also adds dynamic breathing around high packet-density periods,
+rapid or large packet-control changes, and snapshot transitions. A smoothed
+breath curve can omit up to 40% of note onsets and reduce the velocity of
+remaining notes by up to 35% in the heaviest sections. This affects both the
+generated MIDI files and live playback. Adjust `BREATH_MAX_NOTE_DROP`,
+`BREATH_MAX_VELOCITY_REDUCTION`, `BREATH_EVENT_TAIL_SECONDS`,
+`BREATH_SNAPSHOT_WINDOW_SECONDS`, and `BREATH_SMOOTHING_SECONDS` to change the
+amount and timing of the effect.
 
 Before playback, the script analyzes the capture in ten-second windows and
 prints the detected snapshot sections. A burst of unique destinations selects
