@@ -44,6 +44,9 @@ CONTROL_UPDATE_INTERVAL_SECONDS = 0.02
 CONTROL_SMOOTHING_SECONDS = 0.75
 CONTROL_STATUS_INTERVAL_SECONDS = 1.0
 PROGRAM_CHANGE_PAUSE_SECONDS = 0.2
+SNAPSHOT_VOLUME_CC = 104
+SNAPSHOT_FADE_SECONDS = 1.0
+SNAPSHOT_FADE_STEP_SECONDS = 0.05
 TARGET_COMPOSITION_SECONDS = 150
 MIN_NOTE_SECONDS = 1.2
 MAX_NOTE_SECONDS = 3.6
@@ -85,6 +88,7 @@ LAYER_PORTS = {
 }
 DEFAULT_PORT_SETTINGS = {
     "flush_on_snapshot": True,
+    "fade_on_snapshot": False,
     "smoothing_seconds": CONTROL_SMOOTHING_SECONDS,
     "controls": None,
     "send_program_change": True,
@@ -95,6 +99,7 @@ PORT_SETTINGS = {
         "smoothing_seconds": 2.5,
     },
     "IAC Driver Bus 2": {
+        "fade_on_snapshot": True,
         "smoothing_seconds": 1.0,
     },
 }
@@ -518,6 +523,27 @@ def resolve_layer_ports(layer_labels, midi_port=None):
     return {label: LAYER_PORTS[label] for label in layer_labels}
 
 
+def send_snapshot_volume_fade(port, start_value, end_value):
+    steps = max(
+        1, round(SNAPSHOT_FADE_SECONDS / SNAPSHOT_FADE_STEP_SECONDS)
+    )
+    delay = SNAPSHOT_FADE_SECONDS / steps
+    for step in range(steps + 1):
+        value = round(
+            start_value + (end_value - start_value) * step / steps
+        )
+        port.send(
+            Message(
+                "control_change",
+                channel=MIDI_CHANNEL,
+                control=SNAPSHOT_VOLUME_CC,
+                value=value,
+            )
+        )
+        if step < steps:
+            time.sleep(delay)
+
+
 def play_midi(
     note_ideas_by_layer,
     layer_labels,
@@ -535,6 +561,8 @@ def play_midi(
         raise ValueError("CONTROL_STATUS_INTERVAL_SECONDS must be greater than zero.")
     if PROGRAM_CHANGE_PAUSE_SECONDS < 0:
         raise ValueError("PROGRAM_CHANGE_PAUSE_SECONDS cannot be negative.")
+    if SNAPSHOT_FADE_SECONDS <= 0 or SNAPSHOT_FADE_STEP_SECONDS <= 0:
+        raise ValueError("Snapshot fade timing settings must be greater than zero.")
 
     port_names = sorted({layer_ports[label] for label in layer_labels})
     settings = {name: get_port_settings(name) for name in port_names}
@@ -643,6 +671,15 @@ def play_midi(
                         program=initial_preset["program"],
                     )
                 )
+            if settings[name]["fade_on_snapshot"]:
+                ports[name].send(
+                    Message(
+                        "control_change",
+                        channel=MIDI_CHANNEL,
+                        control=SNAPSHOT_VOLUME_CC,
+                        value=127,
+                    )
+                )
         print(
             f"Using {initial_preset['name']} snapshot "
             f"(slot {initial_preset['slot']}, "
@@ -733,6 +770,9 @@ def play_midi(
                 snapshot_name = snapshot_events[snapshot_index][1]
                 preset = SNAPSHOT_PRESETS[snapshot_name]
                 pause_started = time.monotonic()
+                for name in port_names:
+                    if settings[name]["fade_on_snapshot"]:
+                        send_snapshot_volume_fade(ports[name], 127, 0)
                 for key, count in list(active_notes.items()):
                     port_name, channel, pitch = key
                     if not settings[port_name]["flush_on_snapshot"]:
@@ -758,6 +798,9 @@ def play_midi(
                             )
                         )
                 time.sleep(PROGRAM_CHANGE_PAUSE_SECONDS / 2)
+                for name in port_names:
+                    if settings[name]["fade_on_snapshot"]:
+                        send_snapshot_volume_fade(ports[name], 0, 127)
                 start_time += time.monotonic() - pause_started
                 if progress_line_open:
                     print()
@@ -849,6 +892,16 @@ def play_midi(
             for _ in range(count):
                 ports[port_name].send(
                     Message("note_off", channel=channel, note=pitch, velocity=0)
+                )
+        for name in port_names:
+            if name in ports and settings[name]["fade_on_snapshot"]:
+                ports[name].send(
+                    Message(
+                        "control_change",
+                        channel=MIDI_CHANNEL,
+                        control=SNAPSHOT_VOLUME_CC,
+                        value=127,
+                    )
                 )
         raise
     finally:
@@ -1282,7 +1335,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--learn-cc",
         type=int,
-        choices=tuple(CONTROL_CHANGE_NUMBERS.values()),
+        choices=tuple(CONTROL_CHANGE_NUMBERS.values()) + (SNAPSHOT_VOLUME_CC,),
         help="Send a test CC for Reaktor MIDI Learn (requires --midi-port).",
     )
     args = parser.parse_args()

@@ -119,10 +119,13 @@ section changes. Snapshot slots 108–112 are sent as MIDI Program Change values
 to respond to Program Change messages.
 The CLI also reports the active snapshot and MIDI program number as playback
 switches sections, and reports changed dial values at most once per second.
-Snapshot program changes are sent to both buses. At each section change, active
-Bus 2 notes are released; Bus 1 notes are allowed to ring. A 200 ms pause
-surrounds the Program Change, and playback timing resumes after the pause so
-scheduled events do not bunch up.
+Snapshot program changes are sent to both buses. At each section change, Bus 2
+fades down using CC 104, its active notes are released, and it fades back up
+after the Program Change. The fade takes one second in each direction; adjust
+`SNAPSHOT_FADE_SECONDS` to change it. Bus 1 is not faded and its notes are
+allowed to ring. The existing 200 ms Program Change pause remains, and playback
+timing resumes after the fades and pause so scheduled events do not bunch up.
+Map CC 104 to the Bus 2 volume control in Reaktor.
 
 List MIDI output ports Python can use with:
 
@@ -139,7 +142,13 @@ python3 wireshark_to_mid.py --midi-port "IAC Driver Bus 1" --learn-cc 61
 ```
 
 Repeat with `--learn-cc 47`, `--learn-cc 40`, and `--learn-cc 4` for the other
-controls. After learning them, run the CSV playback command above.
+controls. To test the snapshot fade volume assignment, run:
+
+```bash
+python3 wireshark_to_mid.py --midi-port "IAC Driver Bus 2" --learn-cc 104
+```
+
+After learning the controls, run the CSV playback command above.
 
 ## Output
 
