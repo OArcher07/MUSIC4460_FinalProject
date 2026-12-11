@@ -64,11 +64,9 @@ To send every layer to one port instead, use `--midi-port`:
 python3 wireshark_to_mid.py wireshark.csv --midi-port "IAC Driver Bus 1"
 ```
 
-During playback, the CLI refreshes a live status line four times per second
-with elapsed time, packet count and percentage, and current breath level. It
-also prints each layer's destination bus. Snapshot and dial-change messages
-appear on separate lines. `--midi-port` overrides the per-layer routing,
-including when used together with `--play`.
+During playback, the CLI shows the number and percentage of packets processed.
+It also prints each layer's destination bus. `--midi-port` overrides the
+per-layer routing, including when used together with `--play`.
 
 During port playback, packet properties are sent as MIDI Control Change messages
 on MIDI channel 1 on both buses:
