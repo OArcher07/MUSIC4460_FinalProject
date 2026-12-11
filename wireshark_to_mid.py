@@ -41,6 +41,7 @@ TICKS_PER_BEAT = 480
 AUTOMATION_WINDOW_SECONDS = 10
 PACKET_RATE_WINDOW_SECONDS = 1
 CONTROL_UPDATE_INTERVAL_SECONDS = 0.02
+CLI_STATUS_INTERVAL_SECONDS = 0.25
 CONTROL_SMOOTHING_SECONDS = 0.75
 CONTROL_STATUS_INTERVAL_SECONDS = 1.0
 PROGRAM_CHANGE_PAUSE_SECONDS = 0.2
@@ -527,12 +528,15 @@ def play_midi(
     layer_ports,
     snapshot_sections,
     slow_windows,
+    breath_curve,
 ):
     ticks_per_second = BPM / 60 * TICKS_PER_BEAT
     if CONTROL_UPDATE_INTERVAL_SECONDS <= 0:
         raise ValueError("CONTROL_UPDATE_INTERVAL_SECONDS must be greater than zero.")
     if CONTROL_STATUS_INTERVAL_SECONDS <= 0:
         raise ValueError("CONTROL_STATUS_INTERVAL_SECONDS must be greater than zero.")
+    if CLI_STATUS_INTERVAL_SECONDS <= 0:
+        raise ValueError("CLI_STATUS_INTERVAL_SECONDS must be greater than zero.")
     if PROGRAM_CHANGE_PAUSE_SECONDS < 0:
         raise ValueError("PROGRAM_CHANGE_PAUSE_SECONDS cannot be negative.")
 
@@ -628,7 +632,8 @@ def play_midi(
 
     ports = {}
     active_notes = {}
-    progress_line_open = False
+    status_line_open = False
+    status_line_length = 0
     try:
         for name in port_names:
             ports[name] = open_output(name)
@@ -652,13 +657,13 @@ def play_midi(
         start_time = time.monotonic()
         last_control_time = start_time
         last_control_report_time = start_time
+        last_status_time = start_time
         note_index = 0
         packet_index = 0
         density_index = 0
         snapshot_index = 0
         next_control_tick = 0
         control_end_sent = False
-        last_progress_percent = -1
         while (
             note_index < len(note_events)
             or packet_index < len(packet_ticks)
@@ -713,19 +718,6 @@ def play_midi(
                 for control, values in packet_controls.items():
                     target_values[control] = int(values[packet_index])
                 packet_index += 1
-                progress_percent = packet_index * 100 // len(packet_ticks)
-                if progress_percent != last_progress_percent:
-                    print(
-                        f"\rPacket progress: {packet_index:,}/"
-                        f"{len(packet_ticks):,} ({progress_percent}%)",
-                        end="",
-                        flush=True,
-                    )
-                    progress_line_open = True
-                    last_progress_percent = progress_percent
-                if packet_index == len(packet_ticks):
-                    print()
-                    progress_line_open = False
             elif event_type == "density":
                 target_values[density_control] = density_events[density_index][1]
                 density_index += 1
@@ -759,9 +751,10 @@ def play_midi(
                         )
                 time.sleep(PROGRAM_CHANGE_PAUSE_SECONDS / 2)
                 start_time += time.monotonic() - pause_started
-                if progress_line_open:
+                if status_line_open:
                     print()
-                    progress_line_open = False
+                    status_line_open = False
+                    status_line_length = 0
                 elapsed = tick / ticks_per_second
                 minutes = int(elapsed // 60)
                 print(
@@ -807,9 +800,10 @@ def play_midi(
                     >= CONTROL_STATUS_INTERVAL_SECONDS
                     or control_end_sent
                 ):
-                    if progress_line_open:
+                    if status_line_open:
                         print()
-                        progress_line_open = False
+                        status_line_open = False
+                        status_line_length = 0
                     elapsed_play = tick / ticks_per_second
                     minutes = int(elapsed_play // 60)
                     for name, state in port_state.items():
@@ -826,6 +820,39 @@ def play_midi(
                         )
                         state["pending"].clear()
                     last_control_report_time = now
+                if (
+                    now - last_status_time >= CLI_STATUS_INTERVAL_SECONDS
+                    or control_end_sent
+                ):
+                    elapsed_play = min(
+                        max(now - start_time, 0),
+                        playback_end_tick / ticks_per_second,
+                    )
+                    minutes = int(elapsed_play // 60)
+                    progress_percent = (
+                        packet_index * 100 // len(packet_ticks)
+                        if len(packet_ticks)
+                        else 100
+                    )
+                    breath_level = float(
+                        np.interp(elapsed_play, breath_curve[0], breath_curve[1])
+                    )
+                    status_text = (
+                        f"Playback {minutes:02d}:{elapsed_play % 60:05.2f} | "
+                        f"Packets {packet_index:,}/{len(packet_ticks):,} "
+                        f"({progress_percent}%) | Breath {breath_level:.0%}"
+                    )
+                    padding = " " * max(
+                        0, status_line_length - len(status_text)
+                    )
+                    print(
+                        f"\r{status_text}{padding}",
+                        end="",
+                        flush=True,
+                    )
+                    status_line_open = True
+                    status_line_length = len(status_text)
+                    last_status_time = now
                 next_control_tick = max(
                     next_control_tick + control_interval_ticks,
                     round((now - start_time) * ticks_per_second)
@@ -852,7 +879,7 @@ def play_midi(
                 )
         raise
     finally:
-        if progress_line_open:
+        if status_line_open:
             print()
         for port in ports.values():
             port.close()
@@ -1238,6 +1265,7 @@ def main(csv_file, midi_port=None, play=False):
             layer_ports,
             snapshot_sections,
             slow_windows,
+            breath_curve,
         )
 
     print("Wireshark capture mapped to aligned MIDI layers")
