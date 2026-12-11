@@ -25,10 +25,15 @@ Export the Wireshark capture as a CSV that includes these columns:
 1. Open **Audio MIDI Setup** (find it with Spotlight).
 2. Choose **Window → Show MIDI Studio**.
 3. Double-click **IAC Driver**.
-4. Check **Device is online**. The default **IAC Driver Bus 1** is the port
-   used in the run command below.
-5. In Reaktor's MIDI input settings, enable **IAC Driver Bus 1**. Open FM4 and
-   use MIDI Learn to assign the incoming control changes to its controls.
+4. Check **Device is online** and make sure both **IAC Driver Bus 1** and
+   **IAC Driver Bus 2** are available.
+5. In Reaktor or your DAW, route Bus 1 and Bus 2 to separate FM4 instances or
+   tracks, and enable both buses as MIDI inputs. Use MIDI Learn to assign the
+   incoming control changes to the FM4 controls on each instance.
+
+Playback routes **Pad** and **Texture** to Bus 1. **Main Traffic**, **Scan**,
+and **Glitch** go to Bus 2. These assignments are configured in `LAYER_PORTS`
+in the script.
 
 The IAC Driver is a virtual MIDI connection on the Mac; no network MIDI
 software or external MIDI cable is needed.
@@ -47,16 +52,24 @@ Paths relative to the current folder work too:
 python3 wireshark_to_mid.py wireshark.csv
 ```
 
-To also play the generated arrangement through the macOS IAC MIDI port:
+To play the generated arrangement using the two-bus layer routing:
+
+```bash
+python3 wireshark_to_mid.py wireshark.csv --play
+```
+
+To send every layer to one port instead, use `--midi-port`:
 
 ```bash
 python3 wireshark_to_mid.py wireshark.csv --midi-port "IAC Driver Bus 1"
 ```
 
 During playback, the CLI shows the number and percentage of packets processed.
+It also prints each layer's destination bus. `--midi-port` overrides the
+per-layer routing, including when used together with `--play`.
 
 During port playback, packet properties are sent as MIDI Control Change messages
-on channel 1:
+on MIDI channel 1 on both buses:
 
 | CC | Packet property |
 | --- | --- |
@@ -70,11 +83,11 @@ density value already written to `automation.csv`. These are the CC numbers
 assigned in FM4: CC 61 to Operator 1 Out, CC 47 to LFO Rate, CC 40 to Amp Amt,
 and CC 4 to Chorus/Flanger Mix. These assignments keep packet-by-packet
 movement separate from the slower density automation. The control-change
-numbers are defined by `CONTROL_CHANGE_NUMBERS` in the script. During playback,
-all four controls are smoothed with a 750 ms time constant and sampled every
-20 ms. Playback keeps the original timeline and does not add a smoothing tail;
-change `CONTROL_SMOOTHING_SECONDS` or `CONTROL_UPDATE_INTERVAL_SECONDS` in the
-script to adjust the response.
+numbers are defined by `CONTROL_CHANGE_NUMBERS` in the script. All four
+controls are sent to both buses and sampled every 20 ms. Smoothing is
+independent per bus: 2.5 seconds on Bus 1 and 1 second on Bus 2. These values
+are set in `PORT_SETTINGS`; change them there to adjust each instance's
+response. CC smoothing does not add a playback tail.
 Note velocities are scaled to 70% by `NOTE_VELOCITY_SCALE`, preserving their
 relative differences while lowering the overall level. Notes in detected
 Network collapse sections receive an additional 20% scale from
@@ -82,7 +95,10 @@ Network collapse sections receive an additional 20% scale from
 Note duration responds more strongly to packet size through
 `DURATION_SIZE_CURVE_POWER` (2.0), and onset times receive reproducible jitter
 of up to 50 ms through `NOTE_TIMING_JITTER_SECONDS`. Set the jitter to zero to
-disable it.
+disable it. Ten-second windows with packet counts below the capture median are
+stretched by `SLOW_SECTION_STRETCH_FACTOR` (1.5x): notes in those windows last
+longer, and the timing of notes, controls, automation, and snapshot changes is
+expanded together. This can make the composition longer than 150 seconds.
 
 Before playback, the script analyzes the capture in ten-second windows and
 prints the detected snapshot sections. A burst of unique destinations selects
@@ -94,8 +110,9 @@ section changes. Snapshot slots 108–112 are sent as MIDI Program Change values
 to respond to Program Change messages.
 The CLI also reports the active snapshot and MIDI program number as playback
 switches sections, and reports changed dial values at most once per second.
-At each section change, active notes are released and a 200 ms silent pause
-surrounds the Program Change; playback timing resumes after the pause so
+Snapshot program changes are sent to both buses. At each section change, active
+Bus 2 notes are released; Bus 1 notes are allowed to ring. A 200 ms pause
+surrounds the Program Change, and playback timing resumes after the pause so
 scheduled events do not bunch up.
 
 List MIDI output ports Python can use with:
@@ -127,10 +144,10 @@ The script creates or overwrites:
 - `automation.csv`
 
 The MIDI layer files and `automation.csv` are written for reference. When
-`--midi-port` is provided, the script plays the combined arrangement and sends
-packet-driven control changes to Reaktor in real time; press Ctrl+C to stop
-playback. The automation CSV contains packet counts and scaled density values
-for each time window.
+`--play` or `--midi-port` is provided, the script plays the arrangement and
+sends packet-driven control changes to Reaktor in real time; press Ctrl+C to
+stop playback. `--play` uses the configured two-bus routing, while
+`--midi-port` sends all layers to the specified port. The automation CSV
+contains packet counts and scaled density values for each time window.
 
-The script replays an exported capture; it does not stream packets live from
-Wireshark.
+The script replays an exported capture; it does not stream packets live from Wireshark.

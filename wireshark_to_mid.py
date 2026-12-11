@@ -28,6 +28,7 @@ NETWORK_COLLAPSE_VELOCITY_SCALE = 0.2
 DURATION_SIZE_CURVE_POWER = 2.0
 NOTE_TIMING_JITTER_SECONDS = 0.05
 NOTE_TIMING_JITTER_SEED = 42
+SLOW_SECTION_STRETCH_FACTOR = 1.5
 
 # MIDI settings
 BPM = 120
@@ -67,6 +68,29 @@ SNAPSHOT_PRESETS = {
         "slot": 112,
         "program": 111,
         "name": "Network collapse",
+    },
+}
+
+LAYER_PORTS = {
+    "Pad Layer": "IAC Driver Bus 1",
+    "Texture Layer": "IAC Driver Bus 1",
+    "Main Traffic Layer": "IAC Driver Bus 2",
+    "Scan Layer": "IAC Driver Bus 2",
+    "Glitch Layer": "IAC Driver Bus 2",
+}
+DEFAULT_PORT_SETTINGS = {
+    "flush_on_snapshot": True,
+    "smoothing_seconds": CONTROL_SMOOTHING_SECONDS,
+    "controls": None,
+    "send_program_change": True,
+}
+PORT_SETTINGS = {
+    "IAC Driver Bus 1": {
+        "flush_on_snapshot": False,
+        "smoothing_seconds": 2.5,
+    },
+    "IAC Driver Bus 2": {
+        "smoothing_seconds": 1.0,
     },
 }
 
@@ -191,6 +215,8 @@ def write_midi(
     max_duration,
     snapshot_sections,
     timing_seed,
+    slow_windows,
+    target_end_time,
 ):
     if DURATION_SIZE_CURVE_POWER <= 0:
         raise ValueError("DURATION_SIZE_CURVE_POWER must be greater than zero.")
@@ -207,13 +233,20 @@ def write_midi(
     events = []
     note_ideas = []
     rng = np.random.default_rng(timing_seed)
+    playback_note_times = stretch_capture_times(
+        notes_df["time_sec"].to_numpy(),
+        timeline_scale,
+        slow_windows,
+    )
     collapse_windows = {
         window
         for section in snapshot_sections
         if section["snapshot"] == "network_collapse"
         for window in range(section["start_window"], section["end_window"])
     }
-    for row in notes_df.itertuples(index=False):
+    for row, playback_note_time in zip(
+        notes_df.itertuples(index=False), playback_note_times
+    ):
         pitch = packet_to_pitch(row.Length)
         capture_window = int(
             np.floor(row.time_sec / AUTOMATION_WINDOW_SECONDS)
@@ -227,13 +260,29 @@ def write_midi(
         duration = packet_to_duration(
             row.Length, max_length, min_duration, max_duration
         )
+        if capture_window in slow_windows:
+            duration *= SLOW_SECTION_STRETCH_FACTOR
         jitter = rng.uniform(
             -NOTE_TIMING_JITTER_SECONDS,
             NOTE_TIMING_JITTER_SECONDS,
         )
+        window_start = float(
+            stretch_capture_times(
+                [capture_window * AUTOMATION_WINDOW_SECONDS],
+                timeline_scale,
+                slow_windows,
+            )[0]
+        )
+        window_end = float(
+            stretch_capture_times(
+                [(capture_window + 1) * AUTOMATION_WINDOW_SECONDS],
+                timeline_scale,
+                slow_windows,
+            )[0]
+        )
         note_time = min(
-            max(0, row.time_sec * timeline_scale + jitter),
-            TARGET_COMPOSITION_SECONDS - duration,
+            max(window_start, float(playback_note_time) + jitter),
+            max(window_start, window_end - 60 / (BPM * TICKS_PER_BEAT)),
         )
         start_tick = round(note_time * BPM / 60 * TICKS_PER_BEAT)
         end_tick = round(
@@ -263,9 +312,7 @@ def write_midi(
         track.append(message)
         previous_tick = tick
 
-    target_end_tick = round(
-        TARGET_COMPOSITION_SECONDS * BPM / 60 * TICKS_PER_BEAT
-    )
+    target_end_tick = round(target_end_time * BPM / 60 * TICKS_PER_BEAT)
     track.append(
         MetaMessage("end_of_track", time=max(0, target_end_tick - previous_tick))
     )
@@ -288,11 +335,12 @@ def scale_to_midi(values, minimum=None, maximum=None):
     return np.rint(np.clip(scaled, 0, 127)).astype(int)
 
 
-def prepare_packet_controls(df, timeline_scale):
+def prepare_packet_controls(df, timeline_scale, slow_windows):
     ticks_per_second = BPM / 60 * TICKS_PER_BEAT
     packet_times = df["time_sec"].to_numpy(dtype=float)
     packet_ticks = np.rint(
-        packet_times * timeline_scale * ticks_per_second
+        stretch_capture_times(packet_times, timeline_scale, slow_windows)
+        * ticks_per_second
     ).astype(int)
 
     gaps = np.diff(packet_times, prepend=packet_times[0])
@@ -318,29 +366,51 @@ def prepare_packet_controls(df, timeline_scale):
     return packet_ticks, controls
 
 
+def get_port_settings(port_name):
+    return {**DEFAULT_PORT_SETTINGS, **PORT_SETTINGS.get(port_name, {})}
+
+
+def resolve_layer_ports(layer_labels, midi_port=None):
+    if midi_port:
+        return {label: midi_port for label in layer_labels}
+    missing = [label for label in layer_labels if label not in LAYER_PORTS]
+    if missing:
+        raise ValueError("LAYER_PORTS has no entry for: " + ", ".join(missing))
+    return {label: LAYER_PORTS[label] for label in layer_labels}
+
+
 def play_midi(
     note_ideas_by_layer,
+    layer_labels,
     df,
     timeline_scale,
     automation,
-    output_port,
+    layer_ports,
     snapshot_sections,
+    slow_windows,
 ):
     ticks_per_second = BPM / 60 * TICKS_PER_BEAT
     if CONTROL_UPDATE_INTERVAL_SECONDS <= 0:
         raise ValueError("CONTROL_UPDATE_INTERVAL_SECONDS must be greater than zero.")
-    if CONTROL_SMOOTHING_SECONDS <= 0:
-        raise ValueError("CONTROL_SMOOTHING_SECONDS must be greater than zero.")
     if CONTROL_STATUS_INTERVAL_SECONDS <= 0:
         raise ValueError("CONTROL_STATUS_INTERVAL_SECONDS must be greater than zero.")
     if PROGRAM_CHANGE_PAUSE_SECONDS < 0:
         raise ValueError("PROGRAM_CHANGE_PAUSE_SECONDS cannot be negative.")
 
+    port_names = sorted({layer_ports[label] for label in layer_labels})
+    settings = {name: get_port_settings(name) for name in port_names}
+    for name, port_settings in settings.items():
+        if port_settings["smoothing_seconds"] <= 0:
+            raise ValueError(
+                f"smoothing_seconds for {name} must be greater than zero."
+            )
+
     control_interval_ticks = max(
         1, round(CONTROL_UPDATE_INTERVAL_SECONDS * ticks_per_second)
     )
     note_events = []
-    for notes in note_ideas_by_layer:
+    for label, notes in zip(layer_labels, note_ideas_by_layer):
+        port_name = layer_ports[label]
         for note in notes.itertuples(index=False):
             start_tick = round(note.time_sec * ticks_per_second)
             end_tick = round(
@@ -350,18 +420,33 @@ def play_midi(
                 (
                     start_tick,
                     2,
-                    Message("note_on", note=note.pitch, velocity=note.velocity),
+                    port_name,
+                    Message(
+                        "note_on",
+                        channel=MIDI_CHANNEL,
+                        note=int(note.pitch),
+                        velocity=int(note.velocity),
+                    ),
                 )
             )
             note_events.append(
                 (
                     end_tick,
                     0,
-                    Message("note_off", note=note.pitch, velocity=0),
+                    port_name,
+                    Message(
+                        "note_off",
+                        channel=MIDI_CHANNEL,
+                        note=int(note.pitch),
+                        velocity=0,
+                    ),
                 )
             )
     note_events.sort(key=lambda event: (event[0], event[1]))
-    packet_ticks, packet_controls = prepare_packet_controls(df, timeline_scale)
+
+    packet_ticks, packet_controls = prepare_packet_controls(
+        df, timeline_scale, slow_windows
+    )
     density_events = [
         (
             round(row.time_sec * ticks_per_second),
@@ -381,11 +466,18 @@ def play_midi(
         control: int(values[0]) for control, values in packet_controls.items()
     }
     target_values[density_control] = density_events[0][1] if density_events else 0
-    smoothed_values = {
-        control: float(value) for control, value in target_values.items()
-    }
-    last_sent_values = {}
-    pending_control_values = {}
+    port_state = {}
+    for name in port_names:
+        allowed_controls = settings[name]["controls"]
+        port_state[name] = {
+            "smoothed": {
+                control: float(value)
+                for control, value in target_values.items()
+                if allowed_controls is None or control in allowed_controls
+            },
+            "last_sent": {},
+            "pending": {},
+        }
 
     final_event_tick = max(
         note_events[-1][0] if note_events else 0,
@@ -395,22 +487,28 @@ def play_midi(
     )
     playback_end_tick = final_event_tick
 
-    port = open_output(output_port)
+    ports = {}
     active_notes = {}
     progress_line_open = False
     try:
+        for name in port_names:
+            ports[name] = open_output(name)
+
         initial_preset = SNAPSHOT_PRESETS["init"]
-        port.send(
-            Message(
-                "program_change",
-                channel=MIDI_CHANNEL,
-                program=initial_preset["program"],
-            )
-        )
+        for name in port_names:
+            if settings[name]["send_program_change"]:
+                ports[name].send(
+                    Message(
+                        "program_change",
+                        channel=MIDI_CHANNEL,
+                        program=initial_preset["program"],
+                    )
+                )
         print(
             f"Using {initial_preset['name']} snapshot "
             f"(slot {initial_preset['slot']}, "
-            f"MIDI program {initial_preset['program']})"
+            f"MIDI program {initial_preset['program']}) "
+            f"on {len(port_names)} port(s)"
         )
         start_time = time.monotonic()
         last_control_time = start_time
@@ -496,9 +594,12 @@ def play_midi(
                 snapshot_name = snapshot_events[snapshot_index][1]
                 preset = SNAPSHOT_PRESETS[snapshot_name]
                 pause_started = time.monotonic()
-                for (channel, pitch), count in active_notes.items():
+                for key, count in list(active_notes.items()):
+                    port_name, channel, pitch = key
+                    if not settings[port_name]["flush_on_snapshot"]:
+                        continue
                     for _ in range(count):
-                        port.send(
+                        ports[port_name].send(
                             Message(
                                 "note_off",
                                 channel=channel,
@@ -506,15 +607,17 @@ def play_midi(
                                 velocity=0,
                             )
                         )
-                active_notes.clear()
+                    del active_notes[key]
                 time.sleep(PROGRAM_CHANGE_PAUSE_SECONDS / 2)
-                port.send(
-                    Message(
-                        "program_change",
-                        channel=MIDI_CHANNEL,
-                        program=preset["program"],
-                    )
-                )
+                for name in port_names:
+                    if settings[name]["send_program_change"]:
+                        ports[name].send(
+                            Message(
+                                "program_change",
+                                channel=MIDI_CHANNEL,
+                                program=preset["program"],
+                            )
+                        )
                 time.sleep(PROGRAM_CHANGE_PAUSE_SECONDS / 2)
                 start_time += time.monotonic() - pause_started
                 if progress_line_open:
@@ -532,28 +635,35 @@ def play_midi(
             elif event_type == "control":
                 now = time.monotonic()
                 elapsed = now - last_control_time
-                if elapsed > 0:
-                    alpha = 1 - np.exp(-elapsed / CONTROL_SMOOTHING_SECONDS)
-                    for control, target in target_values.items():
-                        smoothed_values[control] += alpha * (
-                            target - smoothed_values[control]
+                for name, state in port_state.items():
+                    smoothed = state["smoothed"]
+                    if elapsed > 0:
+                        alpha = 1 - np.exp(
+                            -elapsed / settings[name]["smoothing_seconds"]
                         )
-                for control, value in smoothed_values.items():
-                    midi_value = int(np.rint(np.clip(value, 0, 127)))
-                    if last_sent_values.get(control) != midi_value:
-                        port.send(
-                            Message(
-                                "control_change",
-                                channel=MIDI_CHANNEL,
-                                control=control,
-                                value=midi_value,
+                        for control in smoothed:
+                            smoothed[control] += alpha * (
+                                target_values[control] - smoothed[control]
                             )
-                        )
-                        last_sent_values[control] = midi_value
-                        pending_control_values[control] = midi_value
+                    for control, value in smoothed.items():
+                        midi_value = int(np.rint(np.clip(value, 0, 127)))
+                        if state["last_sent"].get(control) != midi_value:
+                            ports[name].send(
+                                Message(
+                                    "control_change",
+                                    channel=MIDI_CHANNEL,
+                                    control=control,
+                                    value=midi_value,
+                                )
+                            )
+                            state["last_sent"][control] = midi_value
+                            state["pending"][control] = midi_value
                 last_control_time = now
                 control_end_sent = tick >= playback_end_tick
-                if pending_control_values and (
+                any_pending = any(
+                    state["pending"] for state in port_state.values()
+                )
+                if any_pending and (
                     now - last_control_report_time
                     >= CONTROL_STATUS_INTERVAL_SECONDS
                     or control_end_sent
@@ -561,17 +671,21 @@ def play_midi(
                     if progress_line_open:
                         print()
                         progress_line_open = False
-                    changes = ", ".join(
-                        f"{CONTROL_NAMES[control]}={value}"
-                        for control, value in pending_control_values.items()
-                    )
-                    elapsed = tick / ticks_per_second
-                    minutes = int(elapsed // 60)
-                    print(
-                        f"{minutes:02d}:{elapsed % 60:05.2f} - "
-                        f"Dial changes: {changes}"
-                    )
-                    pending_control_values.clear()
+                    elapsed_play = tick / ticks_per_second
+                    minutes = int(elapsed_play // 60)
+                    for name, state in port_state.items():
+                        if not state["pending"]:
+                            continue
+                        changes = ", ".join(
+                            f"{CONTROL_NAMES[control]}={value}"
+                            for control, value in state["pending"].items()
+                        )
+                        print(
+                            f"{minutes:02d}:{elapsed_play % 60:05.2f} - "
+                            f"[{name.replace('IAC Driver ', '')}] "
+                            f"Dial changes: {changes}"
+                        )
+                        state["pending"].clear()
                     last_control_report_time = now
                 next_control_tick = max(
                     next_control_tick + control_interval_ticks,
@@ -579,33 +693,30 @@ def play_midi(
                     + control_interval_ticks,
                 )
             else:
-                message = note_events[note_index][2]
-                port.send(message)
-
-                if message.type in ("note_on", "note_off"):
-                    note_key = (message.channel, message.note)
-                    if message.type == "note_on" and message.velocity > 0:
-                        active_notes[note_key] = (
-                            active_notes.get(note_key, 0) + 1
-                        )
+                _, _, port_name, message = note_events[note_index]
+                ports[port_name].send(message)
+                note_key = (port_name, message.channel, message.note)
+                if message.type == "note_on" and message.velocity > 0:
+                    active_notes[note_key] = active_notes.get(note_key, 0) + 1
+                else:
+                    remaining = active_notes.get(note_key, 0) - 1
+                    if remaining > 0:
+                        active_notes[note_key] = remaining
                     else:
-                        remaining = active_notes.get(note_key, 0) - 1
-                        if remaining > 0:
-                            active_notes[note_key] = remaining
-                        else:
-                            active_notes.pop(note_key, None)
+                        active_notes.pop(note_key, None)
                 note_index += 1
     except KeyboardInterrupt:
-        for (channel, pitch), count in active_notes.items():
+        for (port_name, channel, pitch), count in active_notes.items():
             for _ in range(count):
-                port.send(
+                ports[port_name].send(
                     Message("note_off", channel=channel, note=pitch, velocity=0)
                 )
         raise
     finally:
         if progress_line_open:
             print()
-        port.close()
+        for port in ports.values():
+            port.close()
 
 
 def test_midi_cc(output_port, control):
@@ -668,6 +779,34 @@ def analyze_capture_windows(df):
     )
 
 
+def stretch_capture_times(capture_times, timeline_scale, slow_windows):
+    values = np.atleast_1d(np.asarray(capture_times, dtype=float))
+    slow_window_numbers = np.array(sorted(slow_windows), dtype=int)
+    if slow_window_numbers.size == 0:
+        return values * timeline_scale
+
+    current_windows = np.floor(
+        values / AUTOMATION_WINDOW_SECONDS
+    ).astype(int)
+    completed_slow_windows = np.searchsorted(
+        slow_window_numbers, current_windows, side="left"
+    )
+    in_slow_window = np.isin(current_windows, slow_window_numbers)
+    partial_slow_window = np.where(
+        in_slow_window,
+        values - current_windows * AUTOMATION_WINDOW_SECONDS,
+        0,
+    )
+    extra_capture_time = (
+        completed_slow_windows * AUTOMATION_WINDOW_SECONDS
+        + partial_slow_window
+    )
+    return (
+        values
+        + extra_capture_time * (SLOW_SECTION_STRETCH_FACTOR - 1)
+    ) * timeline_scale
+
+
 def identify_snapshot_sections(df, timeline_scale):
     (
         metrics,
@@ -676,6 +815,11 @@ def identify_snapshot_sections(df, timeline_scale):
         median_packet_count,
         destination_cutoff,
     ) = analyze_capture_windows(df)
+    slow_windows = set(
+        metrics.index[
+            metrics["packet_count"] < median_packet_count
+        ].astype(int)
+    )
     sections = []
 
     for window, row in metrics.iterrows():
@@ -698,8 +842,18 @@ def identify_snapshot_sections(df, timeline_scale):
         else:
             snapshot = "normal_traffic"
 
-        start_time = window * AUTOMATION_WINDOW_SECONDS * timeline_scale
-        end_time = (window + 1) * AUTOMATION_WINDOW_SECONDS * timeline_scale
+        start_capture_time = window * AUTOMATION_WINDOW_SECONDS
+        end_capture_time = (window + 1) * AUTOMATION_WINDOW_SECONDS
+        start_time = float(
+            stretch_capture_times(
+                [start_capture_time], timeline_scale, slow_windows
+            )[0]
+        )
+        end_time = float(
+            stretch_capture_times(
+                [end_capture_time], timeline_scale, slow_windows
+            )[0]
+        )
         if sections and sections[-1]["snapshot"] == snapshot:
             sections[-1]["end_time_sec"] = end_time
             sections[-1]["end_window"] = window + 1
@@ -717,12 +871,21 @@ def identify_snapshot_sections(df, timeline_scale):
     if sections:
         sections[-1]["end_time_sec"] = max(
             sections[-1]["start_time_sec"],
-            float(df["time_sec"].max()) * timeline_scale,
+            float(
+                stretch_capture_times(
+                    [float(df["time_sec"].max())],
+                    timeline_scale,
+                    slow_windows,
+                )[0]
+            ),
         )
-    return sections
+    return sections, slow_windows
 
 
 def build_midi_layers(df):
+    # Pad + Texture play through the pad instance (Bus 1), so their notes
+    # need to be long enough for the slow attack to open up.
+    # Traffic, Scan and Glitch play through the original FM4 (Bus 2).
     return [
         {
             "label": "Pad Layer",
@@ -740,8 +903,8 @@ def build_midi_layers(df):
                 & (df["Length"] < 1400)
             ],
             "packet_skip": 4,
-            "min_duration": 2.0,
-            "max_duration": 6.0,
+            "min_duration": 4.0,   # was 2.0
+            "max_duration": 8.0,   # was 6.0
         },
         {
             "label": "Main Traffic Layer",
@@ -774,7 +937,7 @@ def build_midi_layers(df):
             "max_duration": 0.12,
         },
     ]
-
+    
 
 def count_overlaps(note_ideas):
     overlapping_notes = 0
@@ -786,7 +949,7 @@ def count_overlaps(note_ideas):
     return overlapping_notes
 
 
-def write_automation(df, output_path, timeline_scale):
+def write_automation(df, output_path, timeline_scale, slow_windows):
     if AUTOMATION_WINDOW_SECONDS <= 0:
         raise ValueError("AUTOMATION_WINDOW_SECONDS must be greater than zero.")
 
@@ -808,10 +971,13 @@ def write_automation(df, output_path, timeline_scale):
     rows = []
     for bin_number, packet_count in packet_counts.items():
         intensity = packet_count / peak_count if peak_count else 0
+        capture_time = bin_number * AUTOMATION_WINDOW_SECONDS
         rows.append(
             {
-                "time_sec": (
-                    bin_number * AUTOMATION_WINDOW_SECONDS * timeline_scale
+                "time_sec": float(
+                    stretch_capture_times(
+                        [capture_time], timeline_scale, slow_windows
+                    )[0]
                 ),
                 "packet_count": int(packet_count),
                 "density_level_0_10": round(intensity * 10, 2),
@@ -823,16 +989,32 @@ def write_automation(df, output_path, timeline_scale):
     return automation
 
 
-def main(csv_file, midi_port=None):
+def main(csv_file, midi_port=None, play=False):
     if PACKET_SKIP < 1:
         raise ValueError("PACKET_SKIP must be at least 1.")
     if AUTOMATION_WINDOW_SECONDS <= 0:
         raise ValueError("AUTOMATION_WINDOW_SECONDS must be greater than zero.")
+    if SLOW_SECTION_STRETCH_FACTOR < 1:
+        raise ValueError("SLOW_SECTION_STRETCH_FACTOR must be at least 1.")
 
     df = load_capture(csv_file)
     layers = build_midi_layers(df)
+    layer_labels = [layer["label"] for layer in layers]
     timeline_scale = calculate_timeline_scale(layers)
-    snapshot_sections = identify_snapshot_sections(df, timeline_scale)
+    snapshot_sections, slow_windows = identify_snapshot_sections(
+        df, timeline_scale
+    )
+    base_capture_end = float(df["time_sec"].max()) * timeline_scale
+    stretched_capture_end = float(
+        stretch_capture_times(
+            [float(df["time_sec"].max())],
+            timeline_scale,
+            slow_windows,
+        )[0]
+    )
+    target_end_time = TARGET_COMPOSITION_SECONDS + max(
+        0, stretched_capture_end - base_capture_end
+    )
 
     def format_time(seconds):
         minutes = int(seconds // 60)
@@ -846,6 +1028,10 @@ def main(csv_file, midi_port=None):
             f"{format_time(section['end_time_sec'])}: {preset['name']} "
             f"(snapshot {preset['slot']}, MIDI program {preset['program']})"
         )
+    print(
+        f"Low-packet windows: {len(slow_windows)}; "
+        f"local stretch: {SLOW_SECTION_STRETCH_FACTOR:.1f}x"
+    )
 
     os.makedirs(OUTPUT_MIDI_DIRECTORY, exist_ok=True)
     max_length = float(df["Length"].max())
@@ -865,6 +1051,8 @@ def main(csv_file, midi_port=None):
             layer["max_duration"],
             snapshot_sections,
             NOTE_TIMING_JITTER_SEED + layer_index,
+            slow_windows,
+            target_end_time,
         )
         note_ideas_by_layer.append(note_ideas)
         layer_summaries.append(
@@ -876,11 +1064,18 @@ def main(csv_file, midi_port=None):
             )
         )
 
-    automation = write_automation(df, OUTPUT_AUTOMATION, timeline_scale)
-    if midi_port:
+    automation = write_automation(
+        df, OUTPUT_AUTOMATION, timeline_scale, slow_windows
+    )
+    if midi_port or play:
+        layer_ports = resolve_layer_ports(layer_labels, midi_port)
         print(
-            f"Playing notes and packet controls to {midi_port} "
-            f"(approximately {TARGET_COMPOSITION_SECONDS} seconds)."
+            "Playing to: "
+            + "; ".join(
+                f"{label} -> {port}" for label, port in layer_ports.items()
+            )
+            + f" (approximately {target_end_time:.1f} seconds before "
+            "snapshot pauses)."
         )
         print(
             "  CC 61: packet length; CC 47: inverse inter-packet gap; "
@@ -888,18 +1083,21 @@ def main(csv_file, midi_port=None):
         )
         play_midi(
             note_ideas_by_layer,
+            layer_labels,
             df,
             timeline_scale,
             automation,
-            midi_port,
+            layer_ports,
             snapshot_sections,
+            slow_windows,
         )
 
     print("Wireshark capture mapped to aligned MIDI layers")
     print(f"  Packets analyzed: {len(df):,}")
     print(f"  Capture duration: {df['time_sec'].max():.1f} seconds")
     print(f"  Packet rhythm stretch: {timeline_scale:.2f}x")
-    print(f"  Target composition duration: {TARGET_COMPOSITION_SECONDS} seconds")
+    print(f"  Base composition target: {TARGET_COMPOSITION_SECONDS} seconds")
+    print(f"  Target plus slow-section stretch: {target_end_time:.1f} seconds")
     print(f"  MIDI layer folder: {OUTPUT_MIDI_DIRECTORY}")
     for label, output_path, note_count, overlap_count in layer_summaries:
         print(
@@ -926,7 +1124,12 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--midi-port",
-        help="Also play the arrangement through this MIDI output port.",
+        help="Send every layer to this single MIDI output port.",
+    )
+    parser.add_argument(
+        "--play",
+        action="store_true",
+        help="Play layers using the per-layer ports configured in LAYER_PORTS.",
     )
     parser.add_argument(
         "--learn-cc",
@@ -944,4 +1147,4 @@ if __name__ == "__main__":
     else:
         if not args.csv_file:
             parser.error("Provide a CSV file unless using --learn-cc.")
-        main(args.csv_file, args.midi_port)
+        main(args.csv_file, args.midi_port, args.play)
