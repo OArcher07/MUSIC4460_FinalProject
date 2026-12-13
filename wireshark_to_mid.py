@@ -1,3 +1,4 @@
+import zlib
 import argparse
 import os
 import time
@@ -24,6 +25,9 @@ OUTPUT_AUTOMATION = "automation.csv"
 # Take every Nth packet to create a manageable source for note ideas
 PACKET_SKIP = 50
 NOTE_VELOCITY_SCALE = 0.5
+DNS_BLIP_SECONDS = 0.1
+DNS_BLIP_GAP_SECONDS = 0.14
+TLS_CHORD_VELOCITY_SCALE = 0.6
 NETWORK_COLLAPSE_VELOCITY_SCALE = 0.2
 DURATION_SIZE_CURVE_POWER = 2.0
 NOTE_TIMING_JITTER_SECONDS = 0.05
@@ -43,10 +47,10 @@ PACKET_RATE_WINDOW_SECONDS = 1
 CONTROL_UPDATE_INTERVAL_SECONDS = 0.02
 CONTROL_SMOOTHING_SECONDS = 0.75
 CONTROL_STATUS_INTERVAL_SECONDS = 1.0
-PROGRAM_CHANGE_PAUSE_SECONDS = 0.2
+PROGRAM_CHANGE_PAUSE_SECONDS = 0.5
 SNAPSHOT_VOLUME_CC = 104
 SNAPSHOT_FADE_SECONDS = 1.0
-SNAPSHOT_FADE_STEP_SECONDS = 0.05
+SNAPSHOT_FADE_STEP_SECONDS = 0.02
 TARGET_COMPOSITION_SECONDS = 150
 MIN_NOTE_SECONDS = 1.2
 MAX_NOTE_SECONDS = 3.6
@@ -95,7 +99,8 @@ DEFAULT_PORT_SETTINGS = {
 }
 PORT_SETTINGS = {
     "IAC Driver Bus 1": {
-        "flush_on_snapshot": False,
+        "flush_on_snapshot": True,
+        "fade_on_snapshot": True,
         "smoothing_seconds": 2.5,
     },
     "IAC Driver Bus 2": {
@@ -135,7 +140,7 @@ def load_capture(path):
             raise ValueError(
                 "Time values must be numeric seconds or Wireshark timestamps."
             )
-        times = timedeltas.dt.total_seconds().to_numpy(dtype=float)
+        times = timedeltas.dt.total_seconds().to_numpy(dtype=float, copy=True)
 
         # Wireshark's time-of-day format wraps at midnight.
         offset = 0.0
@@ -154,19 +159,19 @@ def load_capture(path):
     return df.sort_values("time_sec", kind="stable").reset_index(drop=True)
 
 
-def packet_to_pitch(length):
-    if length < 90:
-        return 48
-    elif length < 200:
-        return 50
-    elif length < 400:
-        return 52
-    elif length < 800:
-        return 55
-    elif length < 1400:
-        return 57
+def packet_to_pitch(length, destination):
+    if length >= 1400:
+        base = 36  # Pad
+    elif length >= 800:
+        base = 43  # Texture
+    elif length >= 200:
+        base = 48  # Main traffic
+    elif length >= 90:
+        base = 55  # Scan
     else:
-        return 60
+        base = 60  # Glitch
+    scale = [0, 2, 5, 7, 9]
+    return base + scale[zlib.crc32(str(destination).encode()) % len(scale)]
 
 
 def packet_to_velocity(length, max_length, section_scale=1.0):
@@ -379,7 +384,7 @@ def write_midi(
     for row, playback_note_time in zip(
         notes_df.itertuples(index=False), playback_note_times
     ):
-        pitch = packet_to_pitch(row.Length)
+        pitch = packet_to_pitch(row.Length, row.Destination)
         capture_window = int(
             np.floor(row.time_sec / AUTOMATION_WINDOW_SECONDS)
         )
@@ -428,26 +433,47 @@ def write_midi(
                 * (1 - BREATH_MAX_VELOCITY_REDUCTION * breath_level)
             ),
         )
-        start_tick = round(note_time * BPM / 60 * TICKS_PER_BEAT)
-        end_tick = round(
-            (note_time + duration) * BPM / 60 * TICKS_PER_BEAT
-        )
+        # Protocol decides the gesture: each voice is
+        # (delay in seconds, pitch, velocity, duration in seconds).
+        protocol = str(getattr(row, "Protocol", "")).upper()
+        if protocol == "DNS":
+            # Two quick notes, rising a fifth.
+            voices = [
+                (0.0, pitch, velocity, DNS_BLIP_SECONDS),
+                (DNS_BLIP_GAP_SECONDS, pitch + 7, velocity, DNS_BLIP_SECONDS),
+            ]
+        elif protocol.startswith("TLS"):
+            # A soft open chord: root, fifth, octave.
+            soft = max(1, round(velocity * TLS_CHORD_VELOCITY_SCALE))
+            voices = [
+                (0.0, pitch + interval, soft, duration)
+                for interval in (0, 7, 12)
+            ]
+        else:
+            voices = [(0.0, pitch, velocity, duration)]
+
         # Mido note_on and note_off messages start and stop each MIDI note.
-        events.append(
-            (start_tick, 1, Message("note_on", note=pitch, velocity=velocity))
-        )
-        events.append(
-            (end_tick, 0, Message("note_off", note=pitch, velocity=0))
-        )
-        note_ideas.append(
-            {
-                "time_sec": note_time,
-                "length_bytes": row.Length,
-                "pitch": pitch,
-                "velocity": velocity,
-                "duration_sec": duration,
-            }
-        )
+        for delay, voice_pitch, voice_velocity, voice_duration in voices:
+            voice_time = note_time + delay
+            start_tick = round(voice_time * BPM / 60 * TICKS_PER_BEAT)
+            end_tick = round(
+                (voice_time + voice_duration) * BPM / 60 * TICKS_PER_BEAT
+            )
+            events.append(
+                (start_tick, 1, Message("note_on", note=voice_pitch, velocity=voice_velocity))
+            )
+            events.append(
+                (end_tick, 0, Message("note_off", note=voice_pitch, velocity=0))
+            )
+            note_ideas.append(
+                {
+                    "time_sec": voice_time,
+                    "length_bytes": row.Length,
+                    "pitch": voice_pitch,
+                    "velocity": voice_velocity,
+                    "duration_sec": voice_duration,
+                }
+            )
 
     previous_tick = 0
     # Mido message times are delta ticks since the prior message, not absolute ticks.
@@ -523,7 +549,7 @@ def resolve_layer_ports(layer_labels, midi_port=None):
     return {label: LAYER_PORTS[label] for label in layer_labels}
 
 
-def send_snapshot_volume_fade(port, start_value, end_value):
+def send_snapshot_volume_fade(ports, start_value, end_value):
     steps = max(
         1, round(SNAPSHOT_FADE_SECONDS / SNAPSHOT_FADE_STEP_SECONDS)
     )
@@ -532,14 +558,15 @@ def send_snapshot_volume_fade(port, start_value, end_value):
         value = round(
             start_value + (end_value - start_value) * step / steps
         )
-        port.send(
-            Message(
-                "control_change",
-                channel=MIDI_CHANNEL,
-                control=SNAPSHOT_VOLUME_CC,
-                value=value,
+        for port in ports:
+            port.send(
+                Message(
+                    "control_change",
+                    channel=MIDI_CHANNEL,
+                    control=SNAPSHOT_VOLUME_CC,
+                    value=value,
+                )
             )
-        )
         if step < steps:
             time.sleep(delay)
 
@@ -770,9 +797,10 @@ def play_midi(
                 snapshot_name = snapshot_events[snapshot_index][1]
                 preset = SNAPSHOT_PRESETS[snapshot_name]
                 pause_started = time.monotonic()
-                for name in port_names:
-                    if settings[name]["fade_on_snapshot"]:
-                        send_snapshot_volume_fade(ports[name], 127, 0)
+                send_snapshot_volume_fade(
+                    [ports[n] for n in port_names if settings[n]["fade_on_snapshot"]],
+                    127, 0,
+                )
                 for key, count in list(active_notes.items()):
                     port_name, channel, pitch = key
                     if not settings[port_name]["flush_on_snapshot"]:
@@ -798,9 +826,10 @@ def play_midi(
                             )
                         )
                 time.sleep(PROGRAM_CHANGE_PAUSE_SECONDS / 2)
-                for name in port_names:
-                    if settings[name]["fade_on_snapshot"]:
-                        send_snapshot_volume_fade(ports[name], 0, 127)
+                send_snapshot_volume_fade(
+                    [ports[n] for n in port_names if settings[n]["fade_on_snapshot"]],
+                    0, 127,
+                )
                 start_time += time.monotonic() - pause_started
                 if progress_line_open:
                     print()
@@ -876,16 +905,27 @@ def play_midi(
                 )
             else:
                 _, _, port_name, message = note_events[note_index]
-                ports[port_name].send(message)
                 note_key = (port_name, message.channel, message.note)
+                held = active_notes.get(note_key, 0)
                 if message.type == "note_on" and message.velocity > 0:
-                    active_notes[note_key] = active_notes.get(note_key, 0) + 1
+                    # Release a sounding copy first so voices don't stack.
+                    if held:
+                        ports[port_name].send(
+                            Message(
+                                "note_off",
+                                channel=message.channel,
+                                note=message.note,
+                                velocity=0,
+                            )
+                        )
+                    ports[port_name].send(message)
+                    active_notes[note_key] = held + 1
+                elif held > 1:
+                    # A newer note on this pitch is still sounding.
+                    active_notes[note_key] = held - 1
                 else:
-                    remaining = active_notes.get(note_key, 0) - 1
-                    if remaining > 0:
-                        active_notes[note_key] = remaining
-                    else:
-                        active_notes.pop(note_key, None)
+                    ports[port_name].send(message)
+                    active_notes.pop(note_key, None)
                 note_index += 1
     except KeyboardInterrupt:
         for (port_name, channel, pitch), count in active_notes.items():
